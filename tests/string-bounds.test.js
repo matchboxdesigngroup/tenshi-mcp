@@ -8,6 +8,7 @@ import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotoc
 import { readLogHandler, MAX_FILTER_LENGTH } from '../src/tools/read-log.js'
 import { readFileHandler, MAX_PATH_LENGTH } from '../src/tools/read-file.js'
 import { VECTORS } from './helpers/host-key-vectors.js'
+import { TOOL_INPUT_SCHEMAS } from '../src/server.js'
 
 // String length bounds count UTF-16 code units (`value.length`), as zod 3
 // did. zod 4's own .min()/.max() count code points, which would let a string
@@ -112,10 +113,10 @@ describe('the SDK counts listed string bounds in UTF-16 units', () => {
     ...maxCases(MAX_PATH_LENGTH).map(([label, p, ok]) => [`read_file path: ${label}`, 'read_file', { site: 'unknown.example', path: p }, ok, 'path', MAX_PATH_LENGTH])
   ]
 
-  // SDK 1.30.1 and 1.32.0 report each issue as one line, "<zod message> at <dot path>"
-  // (1.29.0 printed the zod issues as a JSON array). The whole line is
-  // pinned: exactly one issue, zod 4's too_big text for a string with this
-  // bound, at this field.
+  // Over the wire a refused value gets only the fixed E_INVALID_INPUT result
+  // (tenshi#22), so the refusal itself is pinned on the registered schema:
+  // exactly one issue, zod 4's too_big for a string with this bound, at this
+  // field.
   it.each(table)('%s', async (_label, name, args, accepted, field, max) => {
     const result = await client.callTool({ name, arguments: args })
     expect(result.isError).toBe(true)
@@ -124,9 +125,11 @@ describe('the SDK counts listed string bounds in UTF-16 units', () => {
       // Past the SDK and the handler schema, refused only at the site lookup.
       expect(text).toBe(`Error: ${NOT_AVAILABLE}`)
     } else {
-      const prefix = `MCP error -32602: Input validation error: Invalid arguments for tool ${name}: `
-      expect(text.startsWith(prefix), text.slice(0, 120)).toBe(true)
-      expect(text.slice(prefix.length)).toBe(`Too big: expected string to have <=${max} characters at ${field}`)
+      expect(result.content).toEqual([{ type: 'text', text: 'Error: E_INVALID_INPUT: The tool arguments are invalid.' }])
+      const parsed = TOOL_INPUT_SCHEMAS[name].safeParse(args)
+      expect(parsed.success).toBe(false)
+      expect(parsed.error.issues).toHaveLength(1)
+      expect(parsed.error.issues[0]).toMatchObject({ code: 'too_big', origin: 'string', maximum: max, path: [field] })
     }
   })
 })

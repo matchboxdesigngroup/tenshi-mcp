@@ -256,12 +256,12 @@ Reads the start of a regular file under the WordPress root of a configured site.
 
 ### Errors
 
-Tool failures return a fixed code and message, never the arguments, a server path or remote error text:
+Tool failures return a fixed code and message, never the arguments, a server path or remote error text. The text of a tool error result is always `Error: <code>: <message>`, one fixed text per code. This also holds for the refusals the MCP SDK answers itself: `src/server.js` replaces the SDK's own wording (which can name the tool the caller sent) with the fixed `E_INVALID_INPUT` result. A `tools/call` the SDK refuses before its dispatcher (no or non-string `name`, `arguments` that are not an object, task creation) is answered with a JSON-RPC error whose message is exactly `E_INVALID_INPUT: The tool arguments are invalid.`, with the SDK's error code and no `data`. The transport rewrites every JSON-RPC error answer it cannot attribute to requests of other methods only: an answer whose id is shared with an in-flight `tools/call`, was never seen, or is no longer tracked (at most 4096 ids, oldest evicted) gets the same fixed message. After any eviction, every later error answer on that connection is rewritten. Error answers to other methods keep their message when their id is not shared with a `tools/call`.
 
 | Code | Meaning |
 |---|---|
 | `E_NOT_AVAILABLE` | Unknown site, path outside the root, path refused by the site's `allow` list or the built-in denylist, missing file, not a regular file, file changed between the checks and the open, or permission denied. These cases are deliberately indistinguishable: the result is byte-identical. |
-| `E_INVALID_INPUT` | The arguments failed validation inside the tool (for example a `path` over 1024 characters). Arguments that fail the MCP schema (for example an unknown `log` value) are rejected earlier by the MCP SDK with its own validation message. |
+| `E_INVALID_INPUT` | The call was refused by the SDK's schema check or by the tool's own argument check: an unknown tool name, arguments that fail the tool's input schema (for example an unknown `log` value, a `lines` over 500 or a `path` over 1024 characters), or an empty `site` or `path`. The result is the same fixed text whatever was wrong; the input schemas in `tools/list` give the rules. |
 | `E_TIMEOUT` | The call did not finish within 10 seconds; its SFTP channel was closed. |
 | `E_REMOTE` | The connection or the SFTP session failed. |
 | `E_HOST_KEY` | The server presented an SSH host key that matches none of its `hostKeys` pins. The connection was closed before authentication. The message never says which key was expected or received. |
@@ -356,7 +356,8 @@ The injection and traversal corpus (`tests/fixtures/injection-corpus.json`, run 
 | `tests/injection-corpus.test.js` | The injection and traversal corpus against the fake; cases marked lexical must be refused before any SFTP session opens |
 | `tests/sshd-fixture.test.js` | The corpus against a real OpenSSH sshd; no marker created and only SFTP requests logged by sshd; hard-link residual; OpenSSH `realpath` of a missing last component; host-key pin mismatch; the locked-down account runs no requested command and refuses writes |
 | `tests/no-exec-runtime.test.js` | `read_file` and `read_log` call no `child_process` function and no ssh2 or node-ssh exec, shell, subsystem, forwarding or transfer method (throwing stubs, with SFTP positive controls) |
-| `tests/server.test.js` | Protocol over stdio with the SDK client: server name, tool list, the `tools/list` result against `tests/fixtures/tools-list.json`, which arguments the SDK refuses before a handler runs (unknown keys are not refused), fixed refusal over stdio, env fallback |
+| `tests/server.test.js` | Protocol over stdio with the SDK client: server name, tool list, the `tools/list` result against `tests/fixtures/tools-list.json`, which arguments the SDK refuses before a handler runs (fixed result over stdio, field pinned on the schema; unknown keys are not refused), fixed refusal over stdio, env fallback |
+| `tests/refusals.test.js` | Exact responses for every refusal class over a raw JSON-RPC transport: unknown tool and schema refusals, refusals before the dispatcher, handler refusals (byte-identical `E_NOT_AVAILABLE`), no caller string or server path in any reply, audit bytes match the wire |
 | `tests/schema.test.js` | Tool input schemas strip unknown keys; string bounds count UTF-16 units and keep zod's issue shape and the listed `minLength`/`maxLength` |
 | `tests/string-bounds.test.js` | String bounds in UTF-16 units at the cap with astral characters, surrogate pairs across the cap and lone surrogates, in the handlers, over stdio and in the registry (expected outcomes are the zod 3 outcomes) |
 | `tests/audit-check.test.js` | Audit allowlist check |
@@ -426,7 +427,7 @@ This list is the contract for consumers (the Tenshi side consumes it through mat
 | `server` | string or null | The registry server id for that site, else null. |
 | `request` | object | Argument shapes, see below. |
 | `outcome` | string | `ok`, `refused` (this server or the SDK refused the call), `not_available` (the SFTP server reported the path missing or not permitted) or `error` (timeout, remote or internal failure). |
-| `code` | string or null | The error code returned to the caller (`E_NOT_AVAILABLE`, `E_INVALID_INPUT`, `E_HOST_KEY`, `E_TIMEOUT`, `E_REMOTE`, `E_INTERNAL`); null when `ok`. Every SDK refusal (unknown tool, schema, malformed request, task creation) is recorded as `E_INVALID_INPUT`, although the SDK's own message or JSON-RPC error is what the caller sees. |
+| `code` | string or null | The error code returned to the caller (`E_NOT_AVAILABLE`, `E_INVALID_INPUT`, `E_HOST_KEY`, `E_TIMEOUT`, `E_REMOTE`, `E_INTERNAL`); null when `ok`. Every SDK refusal (unknown tool, schema, malformed request, task creation) is recorded as `E_INVALID_INPUT`, which is also what the caller sees (see "Errors"). |
 | `reason` | string or null | Audit-only refusal or failure kind, see below; null when `ok`. |
 | `durationMs` | number | Wall time of the call in whole milliseconds. |
 | `bytesReturned` | number | UTF-8 bytes of all text content returned to the caller, error text included; for a JSON-RPC error answer, the bytes of its message. |
