@@ -72,14 +72,14 @@ function errorResult(toolError) {
 export const REFUSED_CALL_MESSAGE = new ToolError(ERROR_CODES.INVALID_INPUT).message
 
 /**
- * Most tools/call request ids tracked at once for answers sent without the
- * dispatcher (see RefusalTransport). A request whose answer never comes
- * (cancelled) stays until evicted, oldest first.
+ * Most request ids tracked at once by RefusalTransport. A request whose
+ * answer never comes (cancelled) stays until evicted, oldest first; an
+ * evicted id is no longer known, so an error answer for it is rewritten.
  */
-export const MAX_TRACKED_CALLS = 4096
+export const MAX_TRACKED_IDS = 4096
 
 /** True for an error result exactly as errorResult() builds it. */
-function isFixedErrorResult(result) {
+export function isFixedErrorResult(result) {
   const keys = Object.keys(result)
   if (keys.length !== 2 || !keys.includes('content') || !keys.includes('isError')) return false
   const content = result.content
@@ -98,7 +98,7 @@ function isFixedErrorResult(result) {
  * @param {H} handler
  * @returns {H}
  */
-function normalizeRefusals(handler) {
+export function normalizeRefusals(handler) {
   return /** @type {H} */ (async (request, extra) => {
     const result = await handler(request, extra)
     if (result !== null && typeof result === 'object' && result.isError === true && !isFixedErrorResult(result)) {
@@ -117,18 +117,25 @@ function idKey(message) {
 }
 
 /**
- * A transport that replaces the message of every JSON-RPC error answer to
- * a tools/call request with REFUSED_CALL_MESSAGE and drops its `data`. The
- * SDK answers a malformed tools/call (no or non-string `name`, arguments
- * that are not an object, task creation) with an error whose message lists
- * schema issues. The error code is kept. Other methods and all other
- * messages pass through unchanged.
+ * A transport that gives JSON-RPC error answers the fixed message
+ * REFUSED_CALL_MESSAGE and no `data` unless the answer can only belong to a
+ * request of another method. The SDK answers a malformed tools/call (no or
+ * non-string `name`, arguments that are not an object, task creation) with
+ * an error whose message lists schema issues.
+ *
+ * Fail closed: every incoming request is tracked by id with its method. An
+ * error answer passes through unchanged only when its id is tracked and no
+ * request in flight with that id is a tools/call. An answer for an id that
+ * is untracked (no id, never seen, evicted) or shared with an in-flight
+ * tools/call is rewritten. Each answer retires one tracked request, another
+ * method's first, so a tools/call stays tracked as long as possible. The
+ * error code is kept. Results and notifications pass through unchanged.
  */
 export class RefusalTransport {
   constructor(inner) {
     this._inner = inner
-    /** @type {Set<string>} */
-    this._calls = new Set()
+    /** @type {Map<string, { calls: number, others: number }>} in insertion order, oldest first */
+    this._inFlight = new Map()
     /** @type {((message: any, extra?: any) => void) | undefined} */
     this.onmessage = undefined
     /** @type {(() => void) | undefined} */
@@ -136,16 +143,36 @@ export class RefusalTransport {
     /** @type {((error: Error) => void) | undefined} */
     this.onerror = undefined
     inner.onmessage = (message, extra) => {
-      const key = idKey(message)
-      if (key !== null && message.method === 'tools/call') {
-        this._calls.delete(key)
-        if (this._calls.size >= MAX_TRACKED_CALLS) this._calls.delete(this._calls.values().next().value)
-        this._calls.add(key)
-      }
+      this._track(message)
       this.onmessage?.(message, extra)
     }
     inner.onclose = () => this.onclose?.()
     inner.onerror = error => this.onerror?.(error)
+  }
+
+  _track(message) {
+    if (message === null || typeof message !== 'object' || typeof message.method !== 'string') return
+    const key = idKey(message)
+    if (key === null) return
+    let entry = this._inFlight.get(key)
+    if (!entry) {
+      if (this._inFlight.size >= MAX_TRACKED_IDS) this._inFlight.delete(this._inFlight.keys().next().value)
+      entry = { calls: 0, others: 0 }
+      this._inFlight.set(key, entry)
+    }
+    if (message.method === 'tools/call') entry.calls++
+    else entry.others++
+  }
+
+  /** True when an answer with this key can only belong to another method's request. Retires one request. */
+  _settle(key) {
+    const entry = key === null ? undefined : this._inFlight.get(key)
+    if (!entry) return false
+    const othersOnly = entry.calls === 0
+    if (entry.others > 0) entry.others--
+    else entry.calls--
+    if (entry.calls === 0 && entry.others === 0) this._inFlight.delete(key)
+    return othersOnly
   }
 
   get sessionId() { return this._inner.sessionId }
@@ -156,11 +183,11 @@ export class RefusalTransport {
 
   send(message, options) {
     let out = message
-    if (message !== null && typeof message === 'object' && !('method' in message)) {
-      const key = idKey(message)
-      if (key !== null && this._calls.delete(key) && message.error !== null && typeof message.error === 'object') {
-        const code = Number.isInteger(message.error.code) ? message.error.code : -32603
-        out = { jsonrpc: '2.0', id: message.id, error: { code, message: REFUSED_CALL_MESSAGE } }
+    if (message !== null && typeof message === 'object' && !Array.isArray(message) && !('method' in message)) {
+      const othersOnly = this._settle(idKey(message))
+      if ('error' in message && !othersOnly) {
+        const code = Number.isInteger(message.error?.code) ? message.error.code : -32603
+        out = { jsonrpc: '2.0', id: message.id ?? null, error: { code, message: REFUSED_CALL_MESSAGE } }
       }
     }
     return this._inner.send(out, options)

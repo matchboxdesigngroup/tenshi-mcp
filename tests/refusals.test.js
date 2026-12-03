@@ -7,7 +7,7 @@ import {
   NO_NON_SFTP_REQUESTS
 } from './helpers/fake-sftp-server.js'
 import { createAuditLog } from '../src/audit/log.js'
-import { createServer, AUDITED_TOOLS, resolveSiteIds, REFUSED_CALL_MESSAGE, RefusalTransport, MAX_TRACKED_CALLS } from '../src/server.js'
+import { createServer, AUDITED_TOOLS, resolveSiteIds, REFUSED_CALL_MESSAGE, RefusalTransport, MAX_TRACKED_IDS, isFixedErrorResult, normalizeRefusals } from '../src/server.js'
 import { ERROR_RESULT_TEXTS } from '../src/errors.js'
 import { closeAll } from '../src/ssh/client.js'
 
@@ -61,7 +61,12 @@ async function rawSession() {
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
   await server.connect(serverTransport)
   const replies = new Map()
-  clientTransport.onmessage = message => { if ('id' in message) replies.set(message.id, message) }
+  const all = []
+  clientTransport.onmessage = message => {
+    if (!('id' in message)) return
+    replies.set(message.id, message)
+    all.push(message)
+  }
   await clientTransport.start()
   let id = 0
   async function request(method, params, requestId = ++id) {
@@ -72,8 +77,16 @@ async function rawSession() {
   }
   await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'raw', version: '0' } })
   await clientTransport.send({ jsonrpc: '2.0', method: 'notifications/initialized' })
+  /** Sends every message before waiting for any answer; returns the answers in arrival order. */
+  async function burst(messages) {
+    all.splice(0)
+    await Promise.all(messages.map(message => clientTransport.send({ jsonrpc: '2.0', ...message })))
+    for (let i = 0; i < 400 && all.length < messages.length; i++) await new Promise(r => setTimeout(r, 5))
+    return all.splice(0)
+  }
   return {
     request,
+    burst,
     call: params => request('tools/call', params),
     records: () => lines.map(line => JSON.parse(line)),
     close: () => clientTransport.close()
@@ -171,6 +184,42 @@ describe('refusals the SDK answers before the dispatcher', () => {
   })
 })
 
+describe('requests that share an id in flight', () => {
+  // A tools/call and a request of another method with the same id, sent
+  // together. Whichever is answered first, the tools/call refusal never
+  // leaves with the SDK's wording. The other method's error may be
+  // rewritten too: an answer that cannot be attributed is normalised.
+  const malformed = { method: 'tools/call', params: { name: { [MARKER]: 1 } } }
+  const other = { method: `${MARKER}/method`, params: {} }
+
+  it.each([
+    ['tools/call first', [malformed, other]],
+    ['the other method first', [other, malformed]],
+    ['a ping first', [{ method: 'ping' }, malformed]]
+  ])('never lets a tools/call refusal through in the SDK wording (%s)', async (_label, order) => {
+    const s = await rawSession()
+    try {
+      for (const id of [5, 'five']) {
+        const answers = await s.burst(order.map(m => ({ ...m, id })))
+        expect(answers).toHaveLength(2)
+        const errors = answers.filter(a => a.error)
+        expect(errors.length).toBeGreaterThanOrEqual(1)
+        // Only two texts may appear: the fixed message, or the SDK's
+        // "Method not found" for the other method when it was answered
+        // before the tools/call arrived (attributable to it alone).
+        expect(errors.filter(a => a.error.message === REFUSED_CALL_MESSAGE).length).toBeGreaterThanOrEqual(1)
+        for (const a of errors) {
+          expect(Object.keys(a.error).sort()).toEqual(['code', 'message'])
+          expect([REFUSED_CALL_MESSAGE, 'Method not found']).toContain(a.error.message)
+        }
+        for (const a of answers) expectClean(a)
+      }
+    } finally {
+      await s.close()
+    }
+  })
+})
+
 describe('refusals the handlers answer', () => {
   // Unknown site, path syntax, outside the root, sensitive and missing are
   // one byte-identical answer. None names the path, the site or the server.
@@ -223,25 +272,104 @@ describe('RefusalTransport', () => {
     expect(sent[0].error).toEqual({ code: -32603, message: REFUSED_CALL_MESSAGE })
   })
 
-  it('passes results, notifications and answers to untracked ids through unchanged', async () => {
+  it('passes results and notifications through unchanged', async () => {
     const { inner, outer, sent } = pair()
     inner.onmessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {} })
     const result = { jsonrpc: '2.0', id: 1, result: { content: [] } }
     const note = { jsonrpc: '2.0', method: 'notifications/message', params: { data: MARKER } }
-    const other = { jsonrpc: '2.0', id: 2, error: { code: -32601, message: MARKER } }
     await outer.send(result)
     await outer.send(note)
-    await outer.send(other)
-    expect(sent).toEqual([result, note, other])
+    expect(sent).toEqual([result, note])
   })
 
-  it(`tracks at most ${MAX_TRACKED_CALLS} unanswered calls and evicts the oldest`, async () => {
+  it('passes an error answer through only when its id belongs to other methods alone', async () => {
     const { inner, outer, sent } = pair()
-    for (let i = 0; i <= MAX_TRACKED_CALLS; i++) inner.onmessage({ jsonrpc: '2.0', id: i, method: 'tools/call', params: {} })
-    await outer.send({ jsonrpc: '2.0', id: 0, error: { code: -32602, message: MARKER } })
-    await outer.send({ jsonrpc: '2.0', id: 1, error: { code: -32602, message: MARKER } })
-    await outer.send({ jsonrpc: '2.0', id: MAX_TRACKED_CALLS, error: { code: -32602, message: MARKER } })
-    expect(sent.map(m => m.error.message)).toEqual([MARKER, REFUSED_CALL_MESSAGE, REFUSED_CALL_MESSAGE])
+    inner.onmessage({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })
+    const listError = { jsonrpc: '2.0', id: 2, error: { code: -32601, message: MARKER } }
+    await outer.send(listError)
+    expect(sent).toEqual([listError])
+  })
+
+  it('rewrites an error answer for an id it never saw, has retired, or that has no id', async () => {
+    const { inner, outer, sent } = pair()
+    await outer.send({ jsonrpc: '2.0', id: 3, error: { code: -32601, message: MARKER } })
+    inner.onmessage({ jsonrpc: '2.0', id: 4, method: 'ping' })
+    await outer.send({ jsonrpc: '2.0', id: 4, result: {} })
+    await outer.send({ jsonrpc: '2.0', id: 4, error: { code: -32601, message: MARKER } })
+    await outer.send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: MARKER } })
+    expect(sent.slice(0, 1).concat(sent.slice(2)).map(m => m.error)).toEqual([
+      { code: -32601, message: REFUSED_CALL_MESSAGE },
+      { code: -32601, message: REFUSED_CALL_MESSAGE },
+      { code: -32700, message: REFUSED_CALL_MESSAGE }
+    ])
+  })
+
+  it('keeps a tools/call tracked while another request shares its id, whichever is answered first', async () => {
+    for (const firstAnswer of ['error', 'result']) {
+      const { inner, outer, sent } = pair()
+      inner.onmessage({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: {} })
+      inner.onmessage({ jsonrpc: '2.0', id: 6, method: 'ping' })
+      await outer.send(firstAnswer === 'error'
+        ? { jsonrpc: '2.0', id: 6, error: { code: -32601, message: MARKER } }
+        : { jsonrpc: '2.0', id: 6, result: {} })
+      await outer.send({ jsonrpc: '2.0', id: 6, error: { code: -32603, message: MARKER } })
+      expect(sent.at(-1).error).toEqual({ code: -32603, message: REFUSED_CALL_MESSAGE })
+      expect(JSON.stringify(sent)).not.toContain(MARKER)
+    }
+  })
+
+  it('keeps string and number ids apart', async () => {
+    const { inner, outer, sent } = pair()
+    inner.onmessage({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+    inner.onmessage({ jsonrpc: '2.0', id: '1', method: 'tools/call', params: {} })
+    await outer.send({ jsonrpc: '2.0', id: 1, error: { code: -32601, message: MARKER } })
+    await outer.send({ jsonrpc: '2.0', id: '1', error: { code: -32602, message: MARKER } })
+    expect(sent.map(m => m.error.message)).toEqual([MARKER, REFUSED_CALL_MESSAGE])
+    inner.onmessage({ jsonrpc: '2.0', id: '2', method: 'tools/list', params: {} })
+    inner.onmessage({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: {} })
+    await outer.send({ jsonrpc: '2.0', id: '2', error: { code: -32601, message: MARKER } })
+    await outer.send({ jsonrpc: '2.0', id: 2, error: { code: -32602, message: MARKER } })
+    expect(sent.slice(2).map(m => m.error.message)).toEqual([MARKER, REFUSED_CALL_MESSAGE])
+  })
+
+  it(`tracks at most ${MAX_TRACKED_IDS} ids and rewrites answers for evicted ones`, async () => {
+    const { inner, outer, sent } = pair()
+    for (let i = 0; i <= MAX_TRACKED_IDS; i++) inner.onmessage({ jsonrpc: '2.0', id: i, method: 'tools/list', params: {} })
+    await outer.send({ jsonrpc: '2.0', id: 0, error: { code: -32601, message: MARKER } })
+    await outer.send({ jsonrpc: '2.0', id: 1, error: { code: -32601, message: MARKER } })
+    await outer.send({ jsonrpc: '2.0', id: MAX_TRACKED_IDS, error: { code: -32601, message: MARKER } })
+    expect(sent.map(m => m.error.message)).toEqual([REFUSED_CALL_MESSAGE, MARKER, MARKER])
+  })
+})
+
+describe('normalizeRefusals', () => {
+  const fixed = text => ({ content: [{ type: 'text', text }], isError: true })
+  const run = result => normalizeRefusals(async () => result)({}, {})
+  const replaced = { content: [{ type: 'text', text: INVALID_INPUT_TEXT }], isError: true }
+
+  it('keeps each fixed error result and every non-error result as it is', async () => {
+    for (const text of ERROR_RESULT_TEXTS) {
+      const result = fixed(text)
+      expect(isFixedErrorResult(result)).toBe(true)
+      expect(await run(result)).toBe(result)
+    }
+    for (const result of [{ content: [{ type: 'text', text: MARKER }] }, { content: [], isError: false }, null, undefined]) {
+      expect(await run(result)).toBe(result)
+    }
+  })
+
+  it.each([
+    ['an arbitrary text', fixed(`MCP error -32602: Tool ${MARKER} not found`)],
+    ['a fixed text with an extra top-level key', { ...fixed(INVALID_INPUT_TEXT), structuredContent: { MARKER } }],
+    ['two content items', { content: [{ type: 'text', text: INVALID_INPUT_TEXT }, { type: 'text', text: MARKER }], isError: true }],
+    ['an item with an extra key', { content: [{ type: 'text', text: INVALID_INPUT_TEXT, annotations: { MARKER } }], isError: true }],
+    ['a non-text item', { content: [{ type: 'image', text: INVALID_INPUT_TEXT }], isError: true }],
+    ['no content', { isError: true }],
+    ['a null item', { content: [null], isError: true }],
+    ['a text close to a fixed one', fixed(`${INVALID_INPUT_TEXT} `)]
+  ])('replaces an error result with %s by the fixed E_INVALID_INPUT result', async (_label, result) => {
+    expect(isFixedErrorResult(result)).toBe(false)
+    expect(await run(result)).toEqual(replaced)
   })
 })
 
