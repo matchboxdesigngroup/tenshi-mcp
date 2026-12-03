@@ -7,7 +7,8 @@ import { ZodError } from 'zod'
  * permission denied all share E_NOT_AVAILABLE, so a caller cannot tell them
  * apart from the output. E_HOST_KEY means the server presented a host key
  * that matches none of its registry pins; it never says which key was
- * expected or received.
+ * expected or received. E_LIMIT means a cap on calls, bytes or channels was
+ * reached (src/limits.js, src/ssh/client.js); the audit reason says which.
  */
 export const ERROR_CODES = Object.freeze({
   INVALID_INPUT: 'E_INVALID_INPUT',
@@ -15,7 +16,8 @@ export const ERROR_CODES = Object.freeze({
   TIMEOUT: 'E_TIMEOUT',
   REMOTE: 'E_REMOTE',
   HOST_KEY: 'E_HOST_KEY',
-  INTERNAL: 'E_INTERNAL'
+  INTERNAL: 'E_INTERNAL',
+  LIMIT: 'E_LIMIT'
 })
 
 const MESSAGES = Object.freeze({
@@ -24,6 +26,7 @@ const MESSAGES = Object.freeze({
   E_TIMEOUT: 'The operation timed out.',
   E_REMOTE: 'The remote server could not complete the request.',
   E_HOST_KEY: 'The server host key did not match the registry; the connection was refused.',
+  E_LIMIT: 'A tool usage limit was reached.',
   E_INTERNAL: 'The tool failed unexpectedly.'
 })
 
@@ -58,6 +61,10 @@ export const REASONS = Object.freeze([
   'permission_denied',
   'remote_status',
   'host_key',
+  'limit_concurrency',
+  'limit_channels',
+  'limit_calls',
+  'limit_bytes',
   'timeout',
   'remote',
   'internal'

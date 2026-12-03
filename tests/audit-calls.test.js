@@ -271,15 +271,21 @@ describe('one record per call', () => {
   it('writes exactly one record for each of many concurrent mixed calls, with distinct sequence numbers', async () => {
     const c = await connect({ timeoutMs: 300 })
     try {
+      // Twelve rounds of five concurrent calls: within the concurrency and
+      // channel caps (src/limits.js, src/ssh/client.js), so none is refused
+      // for a limit; tests/limits.test.js covers calls over the caps.
       const calls = []
       for (let i = 0; i < 12; i++) {
-        calls.push(c.client.callTool({ name: 'read_file', arguments: { site: 'example.com', path: 'wp-content/notes.txt' } }))
-        calls.push(c.client.callTool({ name: 'read_file', arguments: { site: 'example.com', path: 'wp-config.php' } }))
-        calls.push(c.client.callTool({ name: 'read_log', arguments: { site: 'example.com', log: 'debug' } }))
-        calls.push(c.client.callTool({ name: SECRET_TOOL, arguments: {} }))
-        calls.push(c.client.callTool({ name: 'read_log', arguments: { site: 'example.com', log: 'nope' } }))
+        const round = [
+          c.client.callTool({ name: 'read_file', arguments: { site: 'example.com', path: 'wp-content/notes.txt' } }),
+          c.client.callTool({ name: 'read_file', arguments: { site: 'example.com', path: 'wp-config.php' } }),
+          c.client.callTool({ name: 'read_log', arguments: { site: 'example.com', log: 'debug' } }),
+          c.client.callTool({ name: SECRET_TOOL, arguments: {} }),
+          c.client.callTool({ name: 'read_log', arguments: { site: 'example.com', log: 'nope' } })
+        ]
+        calls.push(...round)
+        await Promise.all(round)
       }
-      await Promise.all(calls)
       const records = c.records()
       expect(records).toHaveLength(calls.length)
       expect(records.map(r => r.seq).sort((a, b) => a - b)).toEqual(calls.map((_, i) => i + 1))

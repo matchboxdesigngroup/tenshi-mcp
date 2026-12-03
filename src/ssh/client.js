@@ -10,12 +10,20 @@ import { createHostVerifier } from './host-key.js'
 // channel.
 
 /**
- * @typedef {{ ready: Promise<NodeSSH>, ssh: NodeSSH | null, timer: ReturnType<typeof setTimeout> | null }} PoolEntry
+ * @typedef {{ ready: Promise<NodeSSH>, ssh: NodeSSH | null, timer: ReturnType<typeof setTimeout> | null, channels: number }} PoolEntry
  * @type {Map<string, PoolEntry>}
  */
 const pool = new Map()
 
 export const IDLE_MS = 5 * 60 * 1000
+/**
+ * Most SFTP channels open at once on one server connection (tenshi#25). A
+ * slot is taken before the channel is requested and given back when the
+ * caller releases it (src/ssh/sftp.js does when it closes the channel), when
+ * the channel emits 'close' (for example when the connection ends), or when
+ * the request for the channel fails, whichever comes first.
+ */
+export const MAX_CHANNELS_PER_SERVER = 4
 const READY_TIMEOUT_MS = 10000
 
 function expandHome(p) {
@@ -85,10 +93,11 @@ async function connect(server) {
 }
 
 /**
- * Pooled connection for a registered server. Throws before any network
- * activity when the id is not in the registry. Concurrent callers share one
- * connection attempt.
- * @returns {Promise<NodeSSH>}
+ * Pooled connection for a registered server, as its pool entry once the
+ * connection is ready. Throws before any network activity when the id is not
+ * in the registry. Concurrent callers share one connection attempt. The idle
+ * timer is left to the caller.
+ * @returns {Promise<PoolEntry>}
  */
 async function acquire(serverId) {
   const server = getServerConfig(serverId)
@@ -100,7 +109,7 @@ async function acquire(serverId) {
   }
   if (!entry) {
     /** @type {PoolEntry} */
-    const created = { ready: null, ssh: null, timer: null }
+    const created = { ready: null, ssh: null, timer: null, channels: 0 }
     created.ready = connect(server).then(
       ssh => {
         if (pool.get(serverId) !== created) {
@@ -123,17 +132,21 @@ async function acquire(serverId) {
     entry = created
   }
 
-  const ssh = await entry.ready
-  if (pool.get(serverId) === entry) scheduleIdle(serverId, entry)
-  return ssh
+  await entry.ready
+  return entry
 }
 
 /**
  * Open a new SFTP channel on the pooled connection for `serverId`. Only
- * src/ssh/sftp.js calls this; it wraps the channel in a read-only facade and
- * closes it when the call ends or times out. An id that is not in the
- * registry fails with E_NOT_AVAILABLE before any network activity.
- * @returns {Promise<import('ssh2').SFTPWrapper>}
+ * src/ssh/sftp.js calls this; it wraps the channel in a read-only facade,
+ * closes it when the call ends, fails or times out, and then calls
+ * `release`. An id that is not in the registry fails with E_NOT_AVAILABLE
+ * before any network activity. When MAX_CHANNELS_PER_SERVER channels are
+ * already taken on the connection, the call fails with E_LIMIT (reason
+ * `limit_channels`) and opens nothing. A refused call does not extend the
+ * connection's idle time.
+ * @returns {Promise<{ channel: import('ssh2').SFTPWrapper, release: () => void }>}
+ *   release is idempotent
  */
 export async function openSftpChannel(serverId) {
   try {
@@ -141,8 +154,37 @@ export async function openSftpChannel(serverId) {
   } catch (err) {
     throw new ToolError(ERROR_CODES.NOT_AVAILABLE, { cause: err, reason: 'unknown_site' })
   }
-  const ssh = await acquire(serverId)
-  return ssh.requestSFTP()
+  const entry = await acquire(serverId)
+  if (entry.channels >= MAX_CHANNELS_PER_SERVER) {
+    throw new ToolError(ERROR_CODES.LIMIT, { reason: 'limit_channels' })
+  }
+  entry.channels++
+  let released = false
+  const release = () => {
+    if (released) return
+    released = true
+    entry.channels--
+  }
+  if (pool.get(serverId) === entry) scheduleIdle(serverId, entry)
+  let channel
+  try {
+    channel = await entry.ssh.requestSFTP()
+  } catch (err) {
+    release()
+    throw err
+  }
+  channel.once('close', release)
+  return { channel, release }
+}
+
+/**
+ * SFTP channels open or being opened on the pooled connection for
+ * `serverId`; 0 without a connection. A count only, for tests and
+ * diagnostics.
+ * @param {string} serverId
+ */
+export function channelsInUse(serverId) {
+  return pool.get(serverId)?.channels ?? 0
 }
 
 export function closeAll() {

@@ -65,7 +65,7 @@ function createDeadline(ms) {
   }
 }
 
-function createSession(channel, deadline, limits) {
+function createSession(channel, release, deadline, limits) {
   let closed = false
   let bytesRead = 0
 
@@ -134,8 +134,10 @@ function createSession(channel, deadline, limits) {
       closed = true
       // Closing the channel ends the remote SFTP server process for this
       // session; there is no remote command to signal. Pending requests are
-      // abandoned and rejected by the deadline or by ssh2.
+      // abandoned and rejected by the deadline or by ssh2. The channel's
+      // slot on the connection is given back at once.
       try { channel.end() } catch { /* channel already gone */ }
+      release()
     }
   }
 }
@@ -169,18 +171,21 @@ export async function withSftpSession(serverId, work, options = {}) {
 
   try {
     const opening = Promise.resolve().then(() => openSftpChannel(serverId))
-    let channel
+    let opened
     try {
-      channel = await deadline.race(opening)
+      opened = await deadline.race(opening)
     } catch (err) {
       // Timed out while connecting or opening the channel: close the channel
-      // if it still arrives.
-      opening.then(ch => { try { ch.end() } catch { /* already gone */ } }, () => {})
+      // if it still arrives, and give its slot back (src/ssh/client.js).
+      opening.then(late => {
+        try { late.channel.end() } catch { /* already gone */ }
+        late.release()
+      }, () => {})
       // Connection and channel failures are remote errors.
       throw err instanceof ToolError ? err : new ToolError(ERROR_CODES.REMOTE, { cause: err })
     }
 
-    const { session, close } = createSession(channel, deadline, limits)
+    const { session, close } = createSession(opened.channel, opened.release, deadline, limits)
     try {
       const running = Promise.resolve().then(() => work(session))
       // The deadline may win the race; the abandoned work promise must not

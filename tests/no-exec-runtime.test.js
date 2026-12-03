@@ -104,16 +104,22 @@ describe('read_file and read_log never start a process or a remote command', () 
   })
 
   it('serves and refuses reads with no exec, shell, subsystem or process call', async () => {
-    const results = await Promise.all([
-      settle(readFileHandler({ site: 'example.com', path: 'index.php' })),
-      settle(readFileHandler({ site: 'example.com', path: 'wp-config.php' })),
-      settle(readFileHandler({ site: 'example.com', path: 'wp-content/link-out.txt' })),
-      settle(readFileHandler({ site: 'example.com', path: '../../../srv/canary/secret.txt' })),
-      settle(readFileHandler({ site: 'unknown.example', path: 'index.php' })),
-      settle(readLogHandler({ site: 'example.com', log: 'debug', lines: 10 })),
-      settle(readLogHandler({ site: 'example.com', log: 'error', lines: 10, filter: 'error' })),
-      settle(readLogHandler({ site: 'example.com', log: 'access', lines: 10 }))
-    ])
+    // Two concurrent batches: each opens at most MAX_CHANNELS_PER_SERVER
+    // SFTP channels, so no call is refused by the channel cap.
+    const results = [
+      ...await Promise.all([
+        settle(readFileHandler({ site: 'example.com', path: 'index.php' })),
+        settle(readFileHandler({ site: 'example.com', path: 'wp-config.php' })),
+        settle(readFileHandler({ site: 'example.com', path: 'wp-content/link-out.txt' })),
+        settle(readFileHandler({ site: 'example.com', path: '../../../srv/canary/secret.txt' })),
+        settle(readFileHandler({ site: 'unknown.example', path: 'index.php' }))
+      ]),
+      ...await Promise.all([
+        settle(readLogHandler({ site: 'example.com', log: 'debug', lines: 10 })),
+        settle(readLogHandler({ site: 'example.com', log: 'error', lines: 10, filter: 'error' })),
+        settle(readLogHandler({ site: 'example.com', log: 'access', lines: 10 }))
+      ])
+    ]
 
     // First, so a failure names the forbidden call.
     expect(calls).toEqual([])
