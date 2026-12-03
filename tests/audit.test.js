@@ -59,6 +59,7 @@ describe('field helpers', () => {
       invalid_input: 'refused', unknown_tool: 'refused', unknown_site: 'refused', path_syntax: 'refused',
       outside_root: 'refused', denied: 'refused', not_allowed: 'refused', bad_reply: 'refused',
       not_regular_file: 'refused', file_changed: 'refused', host_key: 'refused',
+      limit_concurrency: 'refused', limit_channels: 'refused', limit_calls: 'refused', limit_bytes: 'refused',
       not_found: 'not_available', permission_denied: 'not_available', remote_status: 'not_available',
       timeout: 'error', remote: 'error', internal: 'error'
     })

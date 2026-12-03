@@ -71,6 +71,21 @@ export function outcomeOf(reason) {
 }
 
 /**
+ * The caller's job id from a request's `params._meta` (JOB_ID_META_KEY):
+ * `jobId` is the id when it matches JOB_ID_PATTERN, else null;
+ * `jobIdInvalid` is true when the key was present but its value was not
+ * recorded. The per-job limits (src/limits.js) use the same value.
+ * @param {unknown} meta
+ * @returns {{ jobId: string | null, jobIdInvalid: boolean }}
+ */
+export function jobIdOf(meta) {
+  if (typeName(meta) !== 'object' || !Object.hasOwn(meta, JOB_ID_META_KEY)) return { jobId: null, jobIdInvalid: false }
+  const raw = meta[JOB_ID_META_KEY]
+  const valid = typeof raw === 'string' && JOB_ID_PATTERN.test(raw)
+  return { jobId: valid ? raw : null, jobIdInvalid: !valid }
+}
+
+/**
  * Extension class of the last path segment (see EXTENSION_CLASSES).
  * @param {string} path
  */
@@ -171,13 +186,6 @@ export function createAuditLog({ sink, tools, resolveSite, now = Date.now, clock
     }
     shape.otherKeys = otherKeys
     return shape
-  }
-
-  function jobIdOf(meta) {
-    if (typeName(meta) !== 'object' || !Object.hasOwn(meta, JOB_ID_META_KEY)) return { jobId: null, jobIdInvalid: false }
-    const raw = meta[JOB_ID_META_KEY]
-    const valid = typeof raw === 'string' && JOB_ID_PATTERN.test(raw)
-    return { jobId: valid ? raw : null, jobIdInvalid: !valid }
   }
 
   function buildRecord({ request, ctx, result, thrown, rejected, ts, durationMs }) {

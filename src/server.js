@@ -6,6 +6,7 @@ import { resolveServerForSite } from './config/servers.js'
 import { readLogHandler, LOG_NAMES, MAX_LINES, MAX_FILTER_LENGTH } from './tools/read-log.js'
 import { readFileHandler, MAX_BYTES, DEFAULT_BYTES, MAX_PATH_LENGTH } from './tools/read-file.js'
 import { ERROR_CODES, ERROR_RESULT_TEXTS, ToolError, toToolError } from './errors.js'
+import { createLimits } from './limits.js'
 
 /**
  * Argument kinds per tool for the audit log (see createAuditLog in
@@ -140,7 +141,7 @@ export class RefusalTransport {
     /** @type {Map<string, { calls: number, others: number }>} in insertion order, oldest first */
     this._inFlight = new Map()
     /** Set for good once any id was evicted: answers can no longer be attributed. */
-    this._lostCall = false
+    this._evicted = false
     /** @type {((message: any, extra?: any) => void) | undefined} */
     this.onmessage = undefined
     /** @type {(() => void) | undefined} */
@@ -164,7 +165,7 @@ export class RefusalTransport {
       if (this._inFlight.size >= MAX_TRACKED_IDS) {
         // Every tracked entry still has a request in flight, so its answer
         // could later be charged to another entry with the same id.
-        this._lostCall = true
+        this._evicted = true
         this._inFlight.delete(this._inFlight.keys().next().value)
       }
       entry = { calls: 0, others: 0 }
@@ -178,7 +179,7 @@ export class RefusalTransport {
   _settle(key) {
     const entry = key === null ? undefined : this._inFlight.get(key)
     if (!entry) return false
-    const othersOnly = entry.calls === 0 && !this._lostCall
+    const othersOnly = entry.calls === 0 && !this._evicted
     if (entry.others > 0) entry.others--
     else entry.calls--
     if (entry.calls === 0 && entry.others === 0) this._inFlight.delete(key)
@@ -229,12 +230,16 @@ export function createServer({ audit, timeoutMs }) {
   // server's public setRequestHandler when the first tool is registered.
   // Wrapping it there puts the audit around everything the dispatcher
   // answers: unknown tools, SDK argument validation and every handler.
-  // normalizeRefusals sits inside the audit, so the record counts the bytes
-  // the caller actually receives.
+  // From the outside in: the audit, the usage limits (src/limits.js), then
+  // normalizeRefusals. The limits see the result after normalisation, so
+  // they count the bytes the caller receives, and the audit sees the result
+  // after the limits, so a limit refusal is recorded with its own code and
+  // reason and the record counts the bytes the caller actually receives.
+  const limits = createLimits({ report: (extra, info) => audit.report(extra, info) })
   const lowLevel = server.server
   const setRequestHandler = lowLevel.setRequestHandler.bind(lowLevel)
   lowLevel.setRequestHandler = (schema, handler) =>
-    setRequestHandler(schema, schema === CallToolRequestSchema ? audit.wrapCallHandler(normalizeRefusals(handler)) : handler)
+    setRequestHandler(schema, schema === CallToolRequestSchema ? audit.wrapCallHandler(limits.wrapCallHandler(normalizeRefusals(handler))) : handler)
 
   /**
    * Register a tool whose arguments are `inputSchema`, built with
@@ -289,6 +294,12 @@ export function createServer({ audit, timeoutMs }) {
      * @param {import('@modelcontextprotocol/sdk/shared/transport.js').Transport} transport
      */
     connect: transport => server.connect(new RefusalTransport(audit.wrapTransport(transport))),
-    close: () => server.close()
+    close: () => server.close(),
+    /** Read-only view of the usage limits: `running`, `trackedJobs`, `usage(jobId)`. */
+    limits: Object.freeze({
+      get running() { return limits.running },
+      get trackedJobs() { return limits.trackedJobs },
+      usage: jobId => limits.usage(jobId)
+    })
   }
 }

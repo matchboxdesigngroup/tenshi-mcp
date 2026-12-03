@@ -55,6 +55,6 @@ describe('SFTP layer boundaries', () => {
 
   it('exports nothing from src/ssh/client.js that returns the SSH connection', async () => {
     const client = await import('../src/ssh/client.js')
-    expect(Object.keys(client).sort()).toEqual(['IDLE_MS', 'closeAll', 'hostVerifierFor', 'openSftpChannel'])
+    expect(Object.keys(client).sort()).toEqual(['IDLE_MS', 'MAX_CHANNELS_PER_SERVER', 'channelsInUse', 'closeAll', 'hostVerifierFor', 'openSftpChannel'])
   })
 })

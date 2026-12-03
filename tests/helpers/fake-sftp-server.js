@@ -157,12 +157,15 @@ export async function startFakeSftpServer({ files }) {
     readBytesServed: 0,
     pendingReads: 0,
     openHandles: 0,         // handles opened and not yet closed with CLOSE
+    sftpRefused: 0,         // SFTP subsystem requests refused (refuseSftpSessions), cumulative
     authAttempts: 0         // authentication requests of any method, cumulative
   }
 
   const clients = new Set()
   // When set, authentication waits until the gate resolves (see holdAuthentication).
   let authGate = null
+  // Number of SFTP subsystem requests still to refuse (see refuseSftpSessions).
+  let refuseSftp = 0
 
   function record(op, extra = {}) {
     events.ops.push({ op, ...extra })
@@ -313,7 +316,14 @@ export async function startFakeSftpServer({ files }) {
             rej?.()
           })
         }
-        session.on('sftp', acc => handleSftp(acc()))
+        session.on('sftp', (acc, rej) => {
+          if (refuseSftp > 0) {
+            refuseSftp--
+            events.sftpRefused++
+            return rej()
+          }
+          handleSftp(acc())
+        })
       })
     })
   })
@@ -330,6 +340,10 @@ export async function startFakeSftpServer({ files }) {
     /** The fake's host-key fingerprint in the OpenSSH form, for registry pins. */
     hostKeyFingerprint: opensshFingerprint(hostKey.public),
     events,
+    /** Refuse the next `n` SFTP subsystem requests (the client's channel request fails). */
+    refuseSftpSessions(n) {
+      refuseSftp = n
+    },
     /** Hold every authentication until the returned function is called. */
     holdAuthentication() {
       let release
