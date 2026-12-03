@@ -256,7 +256,7 @@ Reads the start of a regular file under the WordPress root of a configured site.
 
 ### Errors
 
-Tool failures return a fixed code and message, never the arguments, a server path or remote error text. The text of a tool error result is always `Error: <code>: <message>`, one fixed text per code. This also holds for the refusals the MCP SDK answers itself: `src/server.js` replaces the SDK's own wording (which can name the tool the caller sent) with the fixed `E_INVALID_INPUT` result. A `tools/call` the SDK refuses before its dispatcher (no or non-string `name`, `arguments` that are not an object, task creation) is answered with a JSON-RPC error whose message is exactly `E_INVALID_INPUT: The tool arguments are invalid.`, with the SDK's error code and no `data`. The transport rewrites every JSON-RPC error answer it cannot attribute to requests of other methods only: an answer whose id is shared with an in-flight `tools/call`, was never seen, or is no longer tracked (at most 4096 ids, oldest evicted) gets the same fixed message. After any eviction, every later error answer on that connection is rewritten. Error answers to other methods keep their message when their id is not shared with a `tools/call`.
+Tool failures return a fixed code and message, never the arguments, a server path or remote error text. The text of a tool error result is always `Error: <code>: <message>`, one fixed text per code. This also holds for the refusals the MCP SDK answers itself: `src/server.js` replaces the SDK's own wording (which can name the tool the caller sent) with the fixed `E_INVALID_INPUT` result. A `tools/call` the SDK refuses before its dispatcher (no or non-string `name`, `arguments` that are not an object, task creation) is answered with a JSON-RPC error whose message is exactly `E_INVALID_INPUT: The tool arguments are invalid.`, with the SDK's error code and no `data`. The transport rewrites every JSON-RPC error answer it cannot attribute to requests of other methods only: an answer whose id is shared with an in-flight `tools/call`, was never seen, or is no longer tracked (at most 4096 ids, oldest evicted) gets the same fixed message. After any eviction, every later error answer on that connection is rewritten. Until an eviction, error answers to other methods keep their message when their id is not shared with a `tools/call`.
 
 | Code | Meaning |
 |---|---|
@@ -266,6 +266,24 @@ Tool failures return a fixed code and message, never the arguments, a server pat
 | `E_REMOTE` | The connection or the SFTP session failed. |
 | `E_HOST_KEY` | The server presented an SSH host key that matches none of its `hostKeys` pins. The connection was closed before authentication. The message never says which key was expected or received. |
 | `E_INTERNAL` | Unexpected failure inside the tool. |
+| `E_LIMIT` | A usage limit was reached: too many calls running at once, too many SFTP channels open on the server connection, or the job's cap on calls or on returned bytes (see [Limits](#limits)). The text is the same whichever cap it was; the audit log records which. |
+
+### Limits
+
+Caps on tool usage (tenshi#25), in `src/limits.js` and `src/ssh/client.js`. A call over a cap gets the fixed `E_LIMIT` result and writes one audit record with outcome `refused`, code `E_LIMIT` and the reason below.
+
+| Cap | Value | Applies to | Refused when | Reason |
+|---|---|---|---|---|
+| Calls running at once | 6 (`MAX_CONCURRENT_CALLS`) | every `tools/call` the dispatcher answers, in one server process | a call arrives while 6 are running; refused at once, before any network activity (no queue) | `limit_concurrency` |
+| SFTP channels per server connection | 4 (`MAX_CHANNELS_PER_SERVER`) | every call that opens a channel | a call needs a channel while 4 are open or being opened on that server's connection; nothing is opened | `limit_channels` |
+| Calls per job | 50 (`MAX_CALLS_PER_JOB`) | calls with a valid job id | the job already ran 50 calls; refused before any network activity | `limit_calls` |
+| Result bytes per job | 2 MiB, 2097152 (`MAX_BYTES_PER_JOB`) | calls with a valid job id | the result would take the bytes returned to the job past the cap: the result is replaced by `E_LIMIT`, so the cap holds exactly; a job already at the cap is refused before any network activity | `limit_bytes` |
+
+- The job id is the one the audit log records: `params._meta["tenshi/jobId"]` matching `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$` (see "Job id" under [Audit log](#audit-log)). Calls without a valid job id (interactive use) get only the first two caps.
+- A call counts toward its job when it is admitted, whatever its outcome, including calls the SDK refuses inside the dispatcher (unknown tool, invalid arguments). Bytes are the UTF-8 bytes of all text content returned, error texts included, counted as the caller receives them. `E_LIMIT` refusals count as neither calls nor bytes. A `tools/call` the SDK refuses before the dispatcher (malformed request, task creation) runs no tool code and is not counted.
+- At most 1024 job ids are tracked (`MAX_TRACKED_JOBS`); the least recently used one is dropped first. A dropped job's counts are reset: if it calls again it starts from zero.
+- A channel slot is taken before the channel is requested and given back when the call closes the channel (on success, failure and timeout, also when the channel opens only after the call timed out), when the channel closes on its own (for example the connection ended), or when the channel request fails. A call refused for this cap does not extend the connection's idle time.
+- The caps hold per server process; each process started by an MCP client has its own counts.
 
 ---
 
@@ -299,7 +317,7 @@ The tools read over SFTP only. The design follows the platform ADR on tool-layer
 
 `src/policy/redact.js`: before any content leaves the process, every line that looks like it carries a credential is replaced as a whole by `[redacted credential line]`. The rules cover credential-like names followed by an assignment in the common syntaxes (PHP constants and array keys, `var_dump` and `print_r` output, JSON, YAML, INI, environment files, XML elements), with the value on the next line or in a YAML block scalar redacted too; credential-like query-string parameters (keys, tokens, signatures, codes, nonces); any user information in a URL; `Bearer`/`Basic` values; password options on command lines; prose such as "the password is"; cloud key ids, JSON web tokens and well-known token prefixes; private key blocks (also without an END line, and every line above an END line whose BEGIN is outside the text); and base64-only lines with mixed case and digits (key bodies). Lines are classified on their whole text before any filter, selection or cut (see `read_file` and `read_log` above). Every rule is linear in the line length; the tests check 1 MB hostile lines. Tools return only the number of redacted lines (`redactedLines`), never the redacted text. The rules are heuristics: they over-redact rather than under-redact, but a secret in a format they do not recognise is returned. The allowlist and denylist are the primary control.
 
-**Limits:** `read_log` returns at most 500 lines and 51200 bytes from the last 256 KB of the log; `read_file` returns at most 51200 bytes. Each call has a 10-second deadline covering connect, path checks and reads; on expiry the SFTP channel is closed and the call returns `E_TIMEOUT`.
+**Limits:** `read_log` returns at most 500 lines and 51200 bytes from the last 256 KB of the log; `read_file` returns at most 51200 bytes. Each call has a 10-second deadline covering connect, path checks and reads; on expiry the SFTP channel is closed and the call returns `E_TIMEOUT`. Caps on concurrent calls, on SFTP channels per connection and on calls and returned bytes per job are described under [Limits](#limits).
 
 **Errors** are the fixed codes listed under [Errors](#errors).
 
@@ -312,6 +330,7 @@ The tools read over SFTP only. The design follows the platform ADR on tool-layer
 - Refusals are byte-identical, but not identical in cost: a refusal made before any connection (unknown site, lexical or policy refusal of the request) sends no request, and a refusal on the server takes a different number of SFTP round trips depending on where it is decided (for example, a path whose resolved target is outside the root or denied, compared with a missing one). Timing can therefore tell some refusal kinds apart; it does not reveal file contents or whether a file under a denied name exists, because such requests are refused before any connection. With the server unreachable, an unknown site still gets `E_NOT_AVAILABLE` and a known site `E_REMOTE`.
 - Redaction is heuristic: a secret in a format the rules do not recognise is returned.
 - The never-exec guard checks names and syntax, not values. Outside `src/ssh/client.js` and `src/ssh/sftp.js`, a property name assembled at runtime and used as a computed key can reach any property of an object in scope, including the constructor of functions and so code generation; the guard does not prove that deliberately obfuscated code is absent, review does. It also does not see an SSH object passed to a function those two files already import, code inside an allowed dependency, or code outside `src/`. It guards against regressions in this repository, not against code that is already running in the process; a locked-down SFTP-only account on the server is the backstop.
+- The per-job caps apply only to calls that carry a valid job id, and they reset for a job id dropped from the tracking table (at most 1024 ids); a caller that sends no job id gets only the caps on concurrent calls and channels. A channel slot is given back when the call closes the channel, not when the server confirms the close. See [Limits](#limits).
 - The audit log does not record messages the transport cannot parse or requests cancelled before the dispatcher runs (no tool code runs for either), loses records in bursts beyond its queue bound (counted), and records on stderr are only as durable as the process reading them. See [Audit log](#audit-log).
 
 ---
@@ -427,7 +446,7 @@ This list is the contract for consumers (the Tenshi side consumes it through mat
 | `server` | string or null | The registry server id for that site, else null. |
 | `request` | object | Argument shapes, see below. |
 | `outcome` | string | `ok`, `refused` (this server or the SDK refused the call), `not_available` (the SFTP server reported the path missing or not permitted) or `error` (timeout, remote or internal failure). |
-| `code` | string or null | The error code returned to the caller (`E_NOT_AVAILABLE`, `E_INVALID_INPUT`, `E_HOST_KEY`, `E_TIMEOUT`, `E_REMOTE`, `E_INTERNAL`); null when `ok`. Every SDK refusal (unknown tool, schema, malformed request, task creation) is recorded as `E_INVALID_INPUT`, which is also what the caller sees (see "Errors"). |
+| `code` | string or null | The error code returned to the caller (`E_NOT_AVAILABLE`, `E_INVALID_INPUT`, `E_HOST_KEY`, `E_LIMIT`, `E_TIMEOUT`, `E_REMOTE`, `E_INTERNAL`); null when `ok`. Every SDK refusal (unknown tool, schema, malformed request, task creation) is recorded as `E_INVALID_INPUT`, which is also what the caller sees (see "Errors"). |
 | `reason` | string or null | Audit-only refusal or failure kind, see below; null when `ok`. |
 | `durationMs` | number | Wall time of the call in whole milliseconds. |
 | `bytesReturned` | number | UTF-8 bytes of all text content returned to the caller, error text included; for a JSON-RPC error answer, the bytes of its message. |
@@ -454,6 +473,10 @@ This list is the contract for consumers (the Tenshi side consumes it through mat
 | `not_regular_file` | refused | Directory, link or other non-regular file (before or after open). |
 | `file_changed` | refused | Type, permissions, owner or path changed between the checks and the open. |
 | `host_key` | refused | The server's host key matched no pin (`E_HOST_KEY`). |
+| `limit_concurrency` | refused | `E_LIMIT`: too many calls running at once in the server process (see [Limits](#limits)). |
+| `limit_channels` | refused | `E_LIMIT`: too many SFTP channels open on the server connection. |
+| `limit_calls` | refused | `E_LIMIT`: the job reached its cap on calls. |
+| `limit_bytes` | refused | `E_LIMIT`: the result would take the job past its cap on returned bytes (the record's `bytesReturned` is that of the `E_LIMIT` text), or the job was already at the cap. |
 | `not_found` | not_available | SFTP status: no such file. |
 | `permission_denied` | not_available | SFTP status: permission denied. |
 | `remote_status` | not_available | Any other SFTP status on a path operation. |
@@ -472,7 +495,7 @@ Example (one line in the log, wrapped here):
  "redactedLines":null,"truncated":null,"returnedLines":null,"auditDropped":0}
 ```
 
-**Job id.** MCP lets a client put metadata in a request's `params._meta`. A caller passes its job id as `_meta: { "tenshi/jobId": "<id>" }` in `tools/call`, matching `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`. The id is recorded only; it changes nothing else.
+**Job id.** MCP lets a client put metadata in a request's `params._meta`. A caller passes its job id as `_meta: { "tenshi/jobId": "<id>" }` in `tools/call`, matching `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`. The id is recorded and keys the per-job caps (see [Limits](#limits)); it changes nothing else.
 
 ---
 
@@ -486,7 +509,8 @@ src/
   audit/sink.js         Audit sink: stderr or TENSHI_MCP_AUDIT_LOG file, bounded batched non-blocking queue
   config/servers.js     Load + validate servers.json (Zod), lookup functions
   errors.js             Fixed error codes returned to the model
-  ssh/client.js         Connection pool keyed by server ID, 5-min idle timeout, SFTP channels only
+  limits.js             Caps on concurrent calls and on calls and bytes per job
+  ssh/client.js         Connection pool keyed by server ID, 5-min idle timeout, SFTP channels only, channel cap
   ssh/host-key.js       Host-key pins: fingerprint form, constant-time verifier
   ssh/sftp.js           Read-only SFTP session facade with a per-call deadline
   ssh/confine.js        Lexical and canonical (realpath) path confinement, open-time checks
@@ -513,6 +537,7 @@ tests/
   read-file.test.js     Unit: read_file against the fake
   refusal-order.test.js Unit: refusals before any network activity
   errors.test.js        Unit: error codes
+  limits.test.js        Unit and protocol: caps on calls, bytes and channels against the fake
   boundaries.test.js    Unit: module boundaries of the SFTP layer
   no-exec-guard.test.js Unit: static never-exec guard rules and src/ check
   no-exec-runtime.test.js  Unit: no process or remote command at runtime
@@ -532,7 +557,7 @@ tests/
 
 ## Connection behavior
 
-SSH connections are pooled per server ID with a 5-minute idle timeout. If a connection has been idle for 5 minutes it is closed and a new one is opened on the next tool call. Concurrent first calls to the same server share one connection attempt. Each tool call opens its own SFTP channel on the pooled connection and closes it when the call ends, fails or times out. There is no persistent daemon — the process lives only while Claude Code has it spawned.
+SSH connections are pooled per server ID with a 5-minute idle timeout. If a connection has been idle for 5 minutes it is closed and a new one is opened on the next tool call. Concurrent first calls to the same server share one connection attempt. Each tool call opens its own SFTP channel on the pooled connection and closes it when the call ends, fails or times out. At most 4 channels are open at once per connection; see [Limits](#limits). There is no persistent daemon — the process lives only while Claude Code has it spawned.
 
 Graceful shutdown (`SIGINT` / `SIGTERM`) closes all open SSH connections before exiting.
 
