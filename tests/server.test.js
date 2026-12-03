@@ -6,10 +6,13 @@ import path from 'path'
 import { fileURLToPath } from 'url'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { TOOL_INPUT_SCHEMAS } from '../src/server.js'
 
 // Starts the real server (src/index.js) as a child process over stdio and
 // talks to it with the SDK client. No SSH connection is opened: the registry
 // is a copy of servers.json.example and no tool is called.
+
+const INVALID_INPUT_RESULT = [{ type: 'text', text: 'Error: E_INVALID_INPUT: The tool arguments are invalid.' }]
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const entry = path.join(repoRoot, 'src', 'index.js')
@@ -79,12 +82,12 @@ describe('MCP server over stdio', () => {
   }, 20000)
 
   // The SDK validates arguments against the registered schema before a
-  // handler runs. These pin which arguments it refuses and at which path,
-  // not zod's wording, which differs between zod majors. SDK 1.30.1 and
-  // 1.32.0 list one issue per line as "<zod message> at <dot path>" (1.29.0 printed the
-  // zod issues as a JSON array). Over the wire an unknown key can only be
-  // seen not to be refused; tests/schema.test.js checks that toolInputSchema
-  // strips it from the parsed arguments.
+  // handler runs. Over the wire every such refusal is the fixed
+  // E_INVALID_INPUT result, never the SDK's wording (tenshi#22). Which
+  // argument is refused, and at which path, is pinned on the registered
+  // schema itself (TOOL_INPUT_SCHEMAS). Over the wire an unknown key can only
+  // be seen not to be refused; tests/schema.test.js checks that
+  // toolInputSchema strips it from the parsed arguments.
   it('refuses out-of-contract arguments in the SDK and does not refuse unknown keys', async () => {
     const refused = [
       ['read_log', { site: 'unknown.example', log: 'not-a-log', lines: 5 }, ['log']],
@@ -116,13 +119,10 @@ describe('MCP server over stdio', () => {
     try {
       for (const [name, args, issuePath] of refused) {
         const result = await client.callTool({ name, arguments: args })
-        expect(result.isError, JSON.stringify(args)).toBe(true)
-        const prefix = `MCP error -32602: Input validation error: Invalid arguments for tool ${name}: `
-        const text = result.content[0].text
-        expect(text.startsWith(prefix), text).toBe(true)
-        const issues = text.slice(prefix.length).split('\n')
-        expect(issues, text).toHaveLength(1)
-        expect(issues[0].endsWith(` at ${issuePath.join('.')}`), text).toBe(true)
+        expect(result, JSON.stringify(args)).toEqual({ content: INVALID_INPUT_RESULT, isError: true })
+        const parsed = TOOL_INPUT_SCHEMAS[name].safeParse(args)
+        expect(parsed.success, JSON.stringify(args)).toBe(false)
+        expect(parsed.error.issues.map(issue => issue.path), JSON.stringify(args)).toEqual([issuePath])
       }
       for (const [name, args] of accepted) {
         const result = await client.callTool({ name, arguments: args })
@@ -135,23 +135,20 @@ describe('MCP server over stdio', () => {
     }
   }, 20000)
 
-  // SDK 1.32.0 validates a tools/call without "arguments" as an empty object,
-  // so the refusal lists the missing required fields. 1.30.1 answered
-  // "Invalid input: expected object, received undefined" instead. Either way
-  // the call is refused in the SDK and no handler runs.
+  // SDK 1.32.0 validates a tools/call without "arguments" as an empty object
+  // (1.30.1 refused undefined itself). Either way the call is refused in the
+  // SDK, no handler runs and the caller gets the fixed E_INVALID_INPUT
+  // result; the missing required fields are pinned on the schema.
   it('refuses a call without arguments exactly like an empty arguments object', async () => {
     const { client } = await connect({ TENSHI_MCP_SERVERS_PATH: serversPath })
     try {
       for (const [name, required] of [['read_log', ['site', 'log']], ['read_file', ['site', 'path']]]) {
         const absent = await client.callTool({ name })
         const empty = await client.callTool({ name, arguments: {} })
-        expect(absent.isError).toBe(true)
-        expect(absent.content).toEqual(empty.content)
-        const prefix = `MCP error -32602: Input validation error: Invalid arguments for tool ${name}: `
-        const text = absent.content[0].text
-        expect(text.startsWith(prefix), text).toBe(true)
-        const issues = text.slice(prefix.length).split('\n')
-        expect(issues.map(issue => issue.split(' at ').pop()).sort(), text).toEqual([...required].sort())
+        expect(absent).toEqual({ content: INVALID_INPUT_RESULT, isError: true })
+        expect(empty).toEqual(absent)
+        const parsed = TOOL_INPUT_SCHEMAS[name].safeParse({})
+        expect(parsed.error.issues.map(issue => issue.path.join('.')).sort()).toEqual([...required].sort())
       }
     } finally {
       await client.close()

@@ -5,7 +5,7 @@ import { boundedString, toolInputSchema } from './schema.js'
 import { resolveServerForSite } from './config/servers.js'
 import { readLogHandler, LOG_NAMES, MAX_LINES, MAX_FILTER_LENGTH } from './tools/read-log.js'
 import { readFileHandler, MAX_BYTES, DEFAULT_BYTES, MAX_PATH_LENGTH } from './tools/read-file.js'
-import { toToolError } from './errors.js'
+import { ERROR_CODES, ERROR_RESULT_TEXTS, ToolError, toToolError } from './errors.js'
 
 /**
  * Argument kinds per tool for the audit log (see createAuditLog in
@@ -15,6 +15,26 @@ import { toToolError } from './errors.js'
 export const AUDITED_TOOLS = Object.freeze({
   read_log: Object.freeze({ site: 'text', log: LOG_NAMES, lines: 'number', filter: 'text' }),
   read_file: Object.freeze({ site: 'text', path: 'path', maxBytes: 'number' })
+})
+
+/**
+ * Input schemas of the tools, as registered. The SDK validates arguments
+ * against them before a handler runs; a refusal there reaches the caller only
+ * as the fixed E_INVALID_INPUT result. Exported so tests can pin which
+ * arguments are refused and at which path.
+ */
+export const TOOL_INPUT_SCHEMAS = Object.freeze({
+  read_log: toolInputSchema({
+    site: z.string().describe('Site domain, e.g. example.com'),
+    log: z.enum(LOG_NAMES).describe('Log type'),
+    lines: z.number().int().min(1).max(MAX_LINES).default(50).describe('Number of lines to return from the end of the log'),
+    filter: boundedString({ max: MAX_FILTER_LENGTH }).optional().describe('Optional case-insensitive substring; every character is matched literally')
+  }),
+  read_file: toolInputSchema({
+    site: z.string().describe('Site domain, e.g. example.com'),
+    path: boundedString({ max: MAX_PATH_LENGTH }).describe('Path relative to the WordPress root, e.g. wp-content/plugins/example/readme.txt'),
+    maxBytes: z.number().int().min(1).max(MAX_BYTES).default(DEFAULT_BYTES).describe('Max bytes to read')
+  })
 })
 
 /**
@@ -43,6 +63,113 @@ function errorResult(toolError) {
 }
 
 /**
+ * The text of every refusal the MCP SDK answers itself, inside the
+ * tools/call dispatcher (unknown tool, arguments that fail the schema) or
+ * before it (malformed request, task creation). The SDK's own wording can
+ * name the tool the caller sent or describe the rejected value, so it never
+ * reaches the caller.
+ */
+export const REFUSED_CALL_MESSAGE = new ToolError(ERROR_CODES.INVALID_INPUT).message
+
+/**
+ * Most tools/call request ids tracked at once for answers sent without the
+ * dispatcher (see RefusalTransport). A request whose answer never comes
+ * (cancelled) stays until evicted, oldest first.
+ */
+export const MAX_TRACKED_CALLS = 4096
+
+/** True for an error result exactly as errorResult() builds it. */
+function isFixedErrorResult(result) {
+  const keys = Object.keys(result)
+  if (keys.length !== 2 || !keys.includes('content') || !keys.includes('isError')) return false
+  const content = result.content
+  return Array.isArray(content) && content.length === 1 &&
+    content[0] !== null && typeof content[0] === 'object' &&
+    Object.keys(content[0]).length === 2 && content[0].type === 'text' &&
+    ERROR_RESULT_TEXTS.includes(content[0].text)
+}
+
+/**
+ * Wrap the SDK's tools/call dispatcher: an error result that is not one of
+ * the fixed tool errors (the SDK's "tool not found" and schema validation
+ * results) becomes the fixed E_INVALID_INPUT result. Fail closed: any error
+ * result of another shape is replaced too.
+ * @template {(request: any, extra: any) => Promise<any>} H
+ * @param {H} handler
+ * @returns {H}
+ */
+function normalizeRefusals(handler) {
+  return /** @type {H} */ (async (request, extra) => {
+    const result = await handler(request, extra)
+    if (result !== null && typeof result === 'object' && result.isError === true && !isFixedErrorResult(result)) {
+      return errorResult(new ToolError(ERROR_CODES.INVALID_INPUT))
+    }
+    return result
+  })
+}
+
+/** Map key for a JSON-RPC id (string or number), or null without one. */
+function idKey(message) {
+  const id = message?.id
+  if (typeof id === 'string') return `s:${id}`
+  if (typeof id === 'number') return `n:${id}`
+  return null
+}
+
+/**
+ * A transport that replaces the message of every JSON-RPC error answer to
+ * a tools/call request with REFUSED_CALL_MESSAGE and drops its `data`. The
+ * SDK answers a malformed tools/call (no or non-string `name`, arguments
+ * that are not an object, task creation) with an error whose message lists
+ * schema issues. The error code is kept. Other methods and all other
+ * messages pass through unchanged.
+ */
+export class RefusalTransport {
+  constructor(inner) {
+    this._inner = inner
+    /** @type {Set<string>} */
+    this._calls = new Set()
+    /** @type {((message: any, extra?: any) => void) | undefined} */
+    this.onmessage = undefined
+    /** @type {(() => void) | undefined} */
+    this.onclose = undefined
+    /** @type {((error: Error) => void) | undefined} */
+    this.onerror = undefined
+    inner.onmessage = (message, extra) => {
+      const key = idKey(message)
+      if (key !== null && message.method === 'tools/call') {
+        this._calls.delete(key)
+        if (this._calls.size >= MAX_TRACKED_CALLS) this._calls.delete(this._calls.values().next().value)
+        this._calls.add(key)
+      }
+      this.onmessage?.(message, extra)
+    }
+    inner.onclose = () => this.onclose?.()
+    inner.onerror = error => this.onerror?.(error)
+  }
+
+  get sessionId() { return this._inner.sessionId }
+
+  start() { return this._inner.start() }
+
+  close() { return this._inner.close() }
+
+  send(message, options) {
+    let out = message
+    if (message !== null && typeof message === 'object' && !('method' in message)) {
+      const key = idKey(message)
+      if (key !== null && this._calls.delete(key) && message.error !== null && typeof message.error === 'object') {
+        const code = Number.isInteger(message.error.code) ? message.error.code : -32603
+        out = { jsonrpc: '2.0', id: message.id, error: { code, message: REFUSED_CALL_MESSAGE } }
+      }
+    }
+    return this._inner.send(out, options)
+  }
+
+  setProtocolVersion(version) { this._inner.setProtocolVersion?.(version) }
+}
+
+/**
  * The MCP server with both tools, every `tools/call` request recorded by
  * `audit` (one record each, see src/audit/log.js). Throws if the audit
  * wrapper could not be installed, so the server never runs unaudited.
@@ -65,20 +192,22 @@ export function createServer({ audit, timeoutMs }) {
   // server's public setRequestHandler when the first tool is registered.
   // Wrapping it there puts the audit around everything the dispatcher
   // answers: unknown tools, SDK argument validation and every handler.
+  // normalizeRefusals sits inside the audit, so the record counts the bytes
+  // the caller actually receives.
   const lowLevel = server.server
   const setRequestHandler = lowLevel.setRequestHandler.bind(lowLevel)
   lowLevel.setRequestHandler = (schema, handler) =>
-    setRequestHandler(schema, schema === CallToolRequestSchema ? audit.wrapCallHandler(handler) : handler)
+    setRequestHandler(schema, schema === CallToolRequestSchema ? audit.wrapCallHandler(normalizeRefusals(handler)) : handler)
 
   /**
-   * Register a tool whose arguments are the zod object `shape`, through
+   * Register a tool whose arguments are `inputSchema`, built with
    * toolInputSchema (see src/schema.js). server.tool() accepts only a bare
    * shape, which cannot carry the schema metadata toolInputSchema adds.
    */
-  function tool(name, description, shape, run, summarize) {
+  function tool(name, description, inputSchema, run, summarize) {
     return server.registerTool(name, {
       description,
-      inputSchema: toolInputSchema(shape)
+      inputSchema
     }, async (args, extra) => {
       try {
         const result = await run(args)
@@ -97,12 +226,7 @@ export function createServer({ audit, timeoutMs }) {
   tool(
     'read_log',
     'Return the last lines of a WordPress log (debug/error/access) for a configured site. Only the last 256 KB of the log are read and searched. Lines that look like credentials are replaced by a fixed marker before filtering.',
-    {
-      site: z.string().describe('Site domain, e.g. example.com'),
-      log: z.enum(LOG_NAMES).describe('Log type'),
-      lines: z.number().int().min(1).max(MAX_LINES).default(50).describe('Number of lines to return from the end of the log'),
-      filter: boundedString({ max: MAX_FILTER_LENGTH }).optional().describe('Optional case-insensitive substring; every character is matched literally')
-    },
+    TOOL_INPUT_SCHEMAS.read_log,
     ({ site, log, lines, filter }) => readLogHandler({ site, log, lines, filter }, { timeoutMs }),
     result => ({
       redactedLines: result.redactedLines,
@@ -114,11 +238,7 @@ export function createServer({ audit, timeoutMs }) {
   tool(
     'read_file',
     'Read the start of a regular file under the WordPress root of a configured site. Only files whose extension and directory the site allows are served; configuration files with credentials, environment files, dumps, backups, keys and hidden files never are. Lines that look like credentials are replaced by a fixed marker.',
-    {
-      site: z.string().describe('Site domain, e.g. example.com'),
-      path: boundedString({ max: MAX_PATH_LENGTH }).describe('Path relative to the WordPress root, e.g. wp-content/plugins/example/readme.txt'),
-      maxBytes: z.number().int().min(1).max(MAX_BYTES).default(DEFAULT_BYTES).describe('Max bytes to read')
-    },
+    TOOL_INPUT_SCHEMAS.read_file,
     ({ site, path, maxBytes }) => readFileHandler({ site, path, maxBytes }, { timeoutMs }),
     result => ({ redactedLines: result.redactedLines, truncated: result.truncated })
   )
@@ -126,8 +246,12 @@ export function createServer({ audit, timeoutMs }) {
   lowLevel.setRequestHandler = setRequestHandler
   if (!audit.installed) throw new Error('audit log not installed on tools/call')
   return {
-    /** @param {import('@modelcontextprotocol/sdk/shared/transport.js').Transport} transport */
-    connect: transport => server.connect(audit.wrapTransport(transport)),
+    /**
+     * The audit transport sits inside RefusalTransport, so it sees (and
+     * counts) the fixed message the caller receives.
+     * @param {import('@modelcontextprotocol/sdk/shared/transport.js').Transport} transport
+     */
+    connect: transport => server.connect(new RefusalTransport(audit.wrapTransport(transport))),
     close: () => server.close()
   }
 }

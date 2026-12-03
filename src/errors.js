@@ -28,6 +28,16 @@ const MESSAGES = Object.freeze({
 })
 
 /**
+ * Every text a tool error result may carry, one per code: `Error: ` and the
+ * ToolError message. src/server.js replaces any other error result of a
+ * tools/call (the MCP SDK's own refusals, which can name the tool the caller
+ * sent) with the E_INVALID_INPUT text.
+ */
+export const ERROR_RESULT_TEXTS = Object.freeze(
+  Object.values(ERROR_CODES).map(code => `Error: ${code}: ${MESSAGES[code]}`)
+)
+
+/**
  * Why a call was refused or failed, for the audit log only (src/audit/log.js).
  * The model never sees a reason: the message depends on the code alone, so
  * refusals that share a code stay byte-identical in tool output. A reason
