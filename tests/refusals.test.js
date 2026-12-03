@@ -350,11 +350,16 @@ describe('RefusalTransport', () => {
   it('rewrites a late tools/call error charged to an evicted tools/call id', async () => {
     const { inner, outer, sent } = pair()
     inner.onmessage({ jsonrpc: '2.0', id: 'call', method: 'tools/call', params: {} })
+    // The last ping evicts the tools/call entry, the only eviction here.
     for (let i = 0; i < MAX_TRACKED_IDS; i++) inner.onmessage({ jsonrpc: '2.0', id: i, method: 'ping' })
+    // Answer one filler request, so the reuse below fits under the bound and
+    // evicts nothing: only the eviction of the calls-only entry is left to
+    // cause the rewrites.
+    await outer.send({ jsonrpc: '2.0', id: 0, result: {} })
     inner.onmessage({ jsonrpc: '2.0', id: 'call', method: 'tools/list', params: {} })
     await outer.send({ jsonrpc: '2.0', id: 'call', error: { code: -32601, message: MARKER } })
     await outer.send({ jsonrpc: '2.0', id: 'call', error: { code: -32603, message: MARKER, data: MARKER } })
-    expect(sent.map(m => m.error)).toEqual([
+    expect(sent.slice(1).map(m => m.error)).toEqual([
       { code: -32601, message: REFUSED_CALL_MESSAGE },
       { code: -32603, message: REFUSED_CALL_MESSAGE }
     ])
@@ -414,7 +419,8 @@ describe('fixed error texts', () => {
       'Error: E_TIMEOUT: The operation timed out.',
       'Error: E_REMOTE: The remote server could not complete the request.',
       'Error: E_HOST_KEY: The server host key did not match the registry; the connection was refused.',
-      'Error: E_INTERNAL: The tool failed unexpectedly.'
+      'Error: E_INTERNAL: The tool failed unexpectedly.',
+      'Error: E_LIMIT: A tool usage limit was reached.'
     ])
   })
 })
