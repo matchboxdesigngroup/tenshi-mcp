@@ -19,7 +19,7 @@ import {
   MAX_TRACKED_JOBS
 } from '../src/limits.js'
 import { withSftpSession } from '../src/ssh/sftp.js'
-import { closeAll, channelsInUse, MAX_CHANNELS_PER_SERVER } from '../src/ssh/client.js'
+import { closeAll, channelsInUse, IDLE_MS, MAX_CHANNELS_PER_SERVER } from '../src/ssh/client.js'
 import { ERROR_CODES, ERROR_RESULT_TEXTS, ToolError } from '../src/errors.js'
 
 // Caps on calls, bytes and channels (tenshi#25), against the SFTP fake and
@@ -170,8 +170,8 @@ describe('global cap on concurrent calls', () => {
       expect(refused).toHaveLength(2)
       expectLimitRecord(refused[0], 'limit_concurrency')
       expectLimitRecord(refused[1], 'limit_concurrency', 'job-global')
-      // The refused call with a job id is not counted for the job.
-      expect(s.server.limits.usage('job-global')).toEqual({ calls: 0, bytes: 0 })
+      // The refused call with a job id is not counted, nor is its job tracked.
+      expect(s.server.limits.usage('job-global')).toBeNull()
 
       releaseAuth()
       const answers = await Promise.all(running)
@@ -242,7 +242,13 @@ describe('cap on SFTP channels per server connection', () => {
       withSftpSession('fake-server', async session => { await session.realpath(ROOT); await g.opened; return 'done' }))
     await fake.waitFor(() => channelsInUse('fake-server') === MAX_CHANNELS_PER_SERVER)
     const opened = fake.events.sftpSessionsOpened
+    // A refused call does not extend the connection's idle time: no idle
+    // timer is set while it runs.
+    const timers = vi.spyOn(globalThis, 'setTimeout')
     const err = await withSftpSession('fake-server', session => session.realpath(ROOT)).catch(e => e)
+    const idleTimers = timers.mock.calls.filter(([, ms]) => ms === IDLE_MS).length
+    timers.mockRestore()
+    expect(idleTimers).toBe(0)
     expect(err).toBeInstanceOf(ToolError)
     expect(err.code).toBe(ERROR_CODES.LIMIT)
     expect(err.reason).toBe('limit_channels')
@@ -416,14 +422,14 @@ describe('tracked job ids', () => {
       expectLimitReply(await s.call(UNKNOWN_TOOL, 'job-old'))
       for (let i = 0; i < MAX_TRACKED_JOBS - 1; i++) await s.call(UNKNOWN_TOOL, `job-${i}`)
       expect(s.server.limits.trackedJobs).toBe(MAX_TRACKED_JOBS)
-      // Still tracked: refused again (this also makes it the most recent).
+      // Still tracked: refused again. A refused call does not make it the
+      // most recent, so it is still the least recently used.
       expectLimitReply(await s.call(UNKNOWN_TOOL, 'job-old'))
-      await s.call(UNKNOWN_TOOL, 'job-new-1')
-      expect(s.server.limits.usage('job-0')).toBeNull()
       expect(s.server.limits.usage('job-old')).toMatchObject({ calls: MAX_CALLS_PER_JOB })
-      // Push it out: every other tracked id is used after it.
-      for (let i = 1; i < MAX_TRACKED_JOBS; i++) await s.call(UNKNOWN_TOOL, `job-${i}`)
+      // One more admitted job id pushes it out.
+      await s.call(UNKNOWN_TOOL, 'job-new-1')
       expect(s.server.limits.usage('job-old')).toBeNull()
+      expect(s.server.limits.usage('job-0')).toMatchObject({ calls: 1 })
       expect(s.server.limits.trackedJobs).toBe(MAX_TRACKED_JOBS)
       const reply = await s.call(UNKNOWN_TOOL, 'job-old')
       expect(reply.result.content[0].text).toBe('Error: E_INVALID_INPUT: The tool arguments are invalid.')
@@ -527,6 +533,30 @@ describe('createLimits', () => {
     expect(limits.usage('b')).toBeNull()
     expect(limits.usage('a')).toEqual({ calls: 2, bytes: 2 })
     expect(limits.usage('c')).toEqual({ calls: 1, bytes: 1 })
+  })
+
+  it('refused calls neither track nor promote a job id', async () => {
+    const { limits } = setup({ maxTrackedJobs: 2, maxConcurrentCalls: 1, maxCallsPerJob: 1 })
+    let open
+    const opened = new Promise(resolve => { open = resolve })
+    let hold = false
+    const wrapped = limits.wrapCallHandler(async () => { if (hold) await opened; return textResult('x') })
+    await wrapped(request('a'), {})
+    await wrapped(request('b'), {})
+    // Refused for the per-job cap: 'a' is not promoted, so 'a' is still dropped first.
+    expect(await wrapped(request('a'), {})).toEqual(LIMIT_RESULT)
+    // Refused for concurrency: a fresh id is not tracked and evicts nothing.
+    hold = true
+    const running = wrapped(request(), {})
+    expect(await wrapped(request('fresh'), {})).toEqual(LIMIT_RESULT)
+    expect(limits.usage('fresh')).toBeNull()
+    expect(limits.usage('a')).toEqual({ calls: 1, bytes: 1 })
+    open()
+    await running
+    hold = false
+    await wrapped(request('c'), {})
+    expect(limits.usage('a')).toBeNull()
+    expect(limits.usage('b')).toEqual({ calls: 1, bytes: 1 })
   })
 
   it('counts only text items', () => {

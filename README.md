@@ -281,7 +281,7 @@ Caps on tool usage (tenshi#25), in `src/limits.js` and `src/ssh/client.js`. A ca
 
 - The job id is the one the audit log records: `params._meta["tenshi/jobId"]` matching `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$` (see "Job id" under [Audit log](#audit-log)). Calls without a valid job id (interactive use) get only the first two caps.
 - A call counts toward its job when it is admitted, whatever its outcome, including calls the SDK refuses inside the dispatcher (unknown tool, invalid arguments). Bytes are the UTF-8 bytes of all text content returned, error texts included, counted as the caller receives them. `E_LIMIT` refusals count as neither calls nor bytes. A `tools/call` the SDK refuses before the dispatcher (malformed request, task creation) runs no tool code and is not counted.
-- At most 1024 job ids are tracked (`MAX_TRACKED_JOBS`); the least recently used one is dropped first. A dropped job's counts are reset: if it calls again it starts from zero.
+- At most 1024 job ids are tracked (`MAX_TRACKED_JOBS`); the least recently used one is dropped first. Only an admitted call adds or refreshes a job id; a refused call changes neither the tracked ids nor their order. A dropped job's counts are reset, also while it has calls running: if it calls again it starts from zero.
 - A channel slot is taken before the channel is requested and given back when the call closes the channel (on success, failure and timeout, also when the channel opens only after the call timed out), when the channel closes on its own (for example the connection ended), or when the channel request fails. A call refused for this cap does not extend the connection's idle time.
 - The caps hold per server process; each process started by an MCP client has its own counts.
 

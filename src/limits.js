@@ -99,12 +99,16 @@ export function createLimits({
       return /** @type {H} */ (async (request, extra) => {
         const params = request !== null && typeof request === 'object' ? request.params : undefined
         const { jobId } = jobIdOf(params !== null && typeof params === 'object' ? params._meta : undefined)
-        const usage = jobId === null ? null : jobUsage(jobId)
-        if (usage && usage.calls >= maxCallsPerJob) return refuse(extra, 'limit_calls')
-        if (usage && usage.bytes >= maxBytesPerJob) return refuse(extra, 'limit_bytes')
+        // Checked without creating or promoting the job's entry: only an
+        // admitted call does that, so refused calls never change which job
+        // is dropped first.
+        const seen = jobId === null ? undefined : jobs.get(jobId)
+        if (seen && seen.calls >= maxCallsPerJob) return refuse(extra, 'limit_calls')
+        if (seen && seen.bytes >= maxBytesPerJob) return refuse(extra, 'limit_bytes')
         if (running >= maxConcurrentCalls) return refuse(extra, 'limit_concurrency')
 
         running++
+        const usage = jobId === null ? null : jobUsage(jobId)
         if (usage) usage.calls++
         let result
         try {
