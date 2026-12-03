@@ -340,6 +340,31 @@ describe('RefusalTransport', () => {
     await outer.send({ jsonrpc: '2.0', id: MAX_TRACKED_IDS, error: { code: -32601, message: MARKER } })
     expect(sent.map(m => m.error.message)).toEqual([REFUSED_CALL_MESSAGE, MARKER, MARKER])
   })
+
+  it('rewrites every later error answer once an unanswered tools/call was evicted', async () => {
+    const { inner, outer, sent } = pair()
+    inner.onmessage({ jsonrpc: '2.0', id: 'call', method: 'tools/call', params: {} })
+    for (let i = 0; i < MAX_TRACKED_IDS; i++) inner.onmessage({ jsonrpc: '2.0', id: i, method: 'ping' })
+    // The tools/call's id was evicted; another method now reuses it.
+    inner.onmessage({ jsonrpc: '2.0', id: 'call', method: 'tools/list', params: {} })
+    await outer.send({ jsonrpc: '2.0', id: 'call', error: { code: -32601, message: MARKER } })
+    await outer.send({ jsonrpc: '2.0', id: 'call', error: { code: -32603, message: MARKER, data: MARKER } })
+    inner.onmessage({ jsonrpc: '2.0', id: 'later', method: 'tools/list', params: {} })
+    await outer.send({ jsonrpc: '2.0', id: 'later', error: { code: -32601, message: MARKER } })
+    expect(sent.map(m => m.error)).toEqual([
+      { code: -32601, message: REFUSED_CALL_MESSAGE },
+      { code: -32603, message: REFUSED_CALL_MESSAGE },
+      { code: -32601, message: REFUSED_CALL_MESSAGE }
+    ])
+  })
+
+  it('keeps attributing other methods after evicting ids that counted no tools/call', async () => {
+    const { inner, outer, sent } = pair()
+    for (let i = 0; i <= MAX_TRACKED_IDS; i++) inner.onmessage({ jsonrpc: '2.0', id: i, method: 'ping' })
+    inner.onmessage({ jsonrpc: '2.0', id: 'later', method: 'tools/list', params: {} })
+    await outer.send({ jsonrpc: '2.0', id: 'later', error: { code: -32601, message: MARKER } })
+    expect(sent[0].error.message).toBe(MARKER)
+  })
 })
 
 describe('normalizeRefusals', () => {

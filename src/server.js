@@ -74,7 +74,9 @@ export const REFUSED_CALL_MESSAGE = new ToolError(ERROR_CODES.INVALID_INPUT).mes
 /**
  * Most request ids tracked at once by RefusalTransport. A request whose
  * answer never comes (cancelled) stays until evicted, oldest first; an
- * evicted id is no longer known, so an error answer for it is rewritten.
+ * evicted id is no longer known, so an error answer for it is rewritten,
+ * and evicting one that still counts a tools/call makes the transport
+ * rewrite every error answer from then on.
  */
 export const MAX_TRACKED_IDS = 4096
 
@@ -128,14 +130,18 @@ function idKey(message) {
  * request in flight with that id is a tools/call. An answer for an id that
  * is untracked (no id, never seen, evicted) or shared with an in-flight
  * tools/call is rewritten. Each answer retires one tracked request, another
- * method's first, so a tools/call stays tracked as long as possible. The
- * error code is kept. Results and notifications pass through unchanged.
+ * method's first, so a tools/call stays tracked as long as possible. Once
+ * an id that still counted an unanswered tools/call is evicted, that call
+ * can no longer be told apart, so every later error answer is rewritten for
+ * the rest of the connection. The error code is kept. Results and notifications pass through unchanged.
  */
 export class RefusalTransport {
   constructor(inner) {
     this._inner = inner
     /** @type {Map<string, { calls: number, others: number }>} in insertion order, oldest first */
     this._inFlight = new Map()
+    /** Set for good once an id that still counted a tools/call was evicted. */
+    this._lostCall = false
     /** @type {((message: any, extra?: any) => void) | undefined} */
     this.onmessage = undefined
     /** @type {(() => void) | undefined} */
@@ -156,7 +162,11 @@ export class RefusalTransport {
     if (key === null) return
     let entry = this._inFlight.get(key)
     if (!entry) {
-      if (this._inFlight.size >= MAX_TRACKED_IDS) this._inFlight.delete(this._inFlight.keys().next().value)
+      if (this._inFlight.size >= MAX_TRACKED_IDS) {
+        const [oldest, evicted] = this._inFlight.entries().next().value
+        if (evicted.calls > 0) this._lostCall = true
+        this._inFlight.delete(oldest)
+      }
       entry = { calls: 0, others: 0 }
       this._inFlight.set(key, entry)
     }
@@ -168,7 +178,7 @@ export class RefusalTransport {
   _settle(key) {
     const entry = key === null ? undefined : this._inFlight.get(key)
     if (!entry) return false
-    const othersOnly = entry.calls === 0
+    const othersOnly = entry.calls === 0 && !this._lostCall
     if (entry.others > 0) entry.others--
     else entry.calls--
     if (entry.calls === 0 && entry.others === 0) this._inFlight.delete(key)
