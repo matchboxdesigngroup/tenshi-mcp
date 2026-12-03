@@ -332,38 +332,46 @@ describe('RefusalTransport', () => {
     expect(sent.slice(2).map(m => m.error.message)).toEqual([MARKER, REFUSED_CALL_MESSAGE])
   })
 
-  it(`tracks at most ${MAX_TRACKED_IDS} ids and rewrites answers for evicted ones`, async () => {
+  it(`tracks at most ${MAX_TRACKED_IDS} ids and attributes nothing after an eviction`, async () => {
     const { inner, outer, sent } = pair()
-    for (let i = 0; i <= MAX_TRACKED_IDS; i++) inner.onmessage({ jsonrpc: '2.0', id: i, method: 'tools/list', params: {} })
-    await outer.send({ jsonrpc: '2.0', id: 0, error: { code: -32601, message: MARKER } })
+    for (let i = 0; i < MAX_TRACKED_IDS; i++) inner.onmessage({ jsonrpc: '2.0', id: i, method: 'tools/list', params: {} })
+    // At the bound, without an eviction: other methods are still attributed.
     await outer.send({ jsonrpc: '2.0', id: 1, error: { code: -32601, message: MARKER } })
-    await outer.send({ jsonrpc: '2.0', id: MAX_TRACKED_IDS, error: { code: -32601, message: MARKER } })
-    expect(sent.map(m => m.error.message)).toEqual([REFUSED_CALL_MESSAGE, MARKER, MARKER])
+    inner.onmessage({ jsonrpc: '2.0', id: 'x', method: 'tools/list', params: {} })
+    inner.onmessage({ jsonrpc: '2.0', id: 'y', method: 'tools/list', params: {} })
+    // That one evicted id 0: from now on no error answer is attributed.
+    await outer.send({ jsonrpc: '2.0', id: 0, error: { code: -32601, message: MARKER } })
+    await outer.send({ jsonrpc: '2.0', id: 2, error: { code: -32601, message: MARKER } })
+    inner.onmessage({ jsonrpc: '2.0', id: 'later', method: 'tools/list', params: {} })
+    await outer.send({ jsonrpc: '2.0', id: 'later', error: { code: -32601, message: MARKER } })
+    expect(sent.map(m => m.error.message)).toEqual([MARKER, REFUSED_CALL_MESSAGE, REFUSED_CALL_MESSAGE, REFUSED_CALL_MESSAGE])
   })
 
-  it('rewrites every later error answer once an unanswered tools/call was evicted', async () => {
+  it('rewrites a late tools/call error charged to an evicted tools/call id', async () => {
     const { inner, outer, sent } = pair()
     inner.onmessage({ jsonrpc: '2.0', id: 'call', method: 'tools/call', params: {} })
     for (let i = 0; i < MAX_TRACKED_IDS; i++) inner.onmessage({ jsonrpc: '2.0', id: i, method: 'ping' })
-    // The tools/call's id was evicted; another method now reuses it.
     inner.onmessage({ jsonrpc: '2.0', id: 'call', method: 'tools/list', params: {} })
     await outer.send({ jsonrpc: '2.0', id: 'call', error: { code: -32601, message: MARKER } })
     await outer.send({ jsonrpc: '2.0', id: 'call', error: { code: -32603, message: MARKER, data: MARKER } })
-    inner.onmessage({ jsonrpc: '2.0', id: 'later', method: 'tools/list', params: {} })
-    await outer.send({ jsonrpc: '2.0', id: 'later', error: { code: -32601, message: MARKER } })
     expect(sent.map(m => m.error)).toEqual([
       { code: -32601, message: REFUSED_CALL_MESSAGE },
-      { code: -32603, message: REFUSED_CALL_MESSAGE },
-      { code: -32601, message: REFUSED_CALL_MESSAGE }
+      { code: -32603, message: REFUSED_CALL_MESSAGE }
     ])
   })
 
-  it('keeps attributing other methods after evicting ids that counted no tools/call', async () => {
+  it('rewrites a late tools/call error charged to an id whose other-method entry was evicted', async () => {
     const { inner, outer, sent } = pair()
-    for (let i = 0; i <= MAX_TRACKED_IDS; i++) inner.onmessage({ jsonrpc: '2.0', id: i, method: 'ping' })
-    inner.onmessage({ jsonrpc: '2.0', id: 'later', method: 'tools/list', params: {} })
-    await outer.send({ jsonrpc: '2.0', id: 'later', error: { code: -32601, message: MARKER } })
-    expect(sent[0].error.message).toBe(MARKER)
+    // A slow request of another method, evicted while unanswered.
+    inner.onmessage({ jsonrpc: '2.0', id: 'slow', method: 'tools/list', params: {} })
+    for (let i = 0; i < MAX_TRACKED_IDS; i++) inner.onmessage({ jsonrpc: '2.0', id: i, method: 'ping' })
+    // A tools/call reuses the id; the slow answer arrives first and is charged to it.
+    inner.onmessage({ jsonrpc: '2.0', id: 'slow', method: 'tools/call', params: {} })
+    await outer.send({ jsonrpc: '2.0', id: 'slow', result: {} })
+    // Another method reuses the id again before the call's error answer.
+    inner.onmessage({ jsonrpc: '2.0', id: 'slow', method: 'tools/list', params: {} })
+    await outer.send({ jsonrpc: '2.0', id: 'slow', error: { code: -32603, message: MARKER, data: MARKER } })
+    expect(sent[1].error).toEqual({ code: -32603, message: REFUSED_CALL_MESSAGE })
   })
 })
 

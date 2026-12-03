@@ -74,9 +74,8 @@ export const REFUSED_CALL_MESSAGE = new ToolError(ERROR_CODES.INVALID_INPUT).mes
 /**
  * Most request ids tracked at once by RefusalTransport. A request whose
  * answer never comes (cancelled) stays until evicted, oldest first; an
- * evicted id is no longer known, so an error answer for it is rewritten,
- * and evicting one that still counts a tools/call makes the transport
- * rewrite every error answer from then on.
+ * evicted id is no longer known, so after any eviction the transport
+ * rewrites every error answer from then on.
  */
 export const MAX_TRACKED_IDS = 4096
 
@@ -131,8 +130,8 @@ function idKey(message) {
  * is untracked (no id, never seen, evicted) or shared with an in-flight
  * tools/call is rewritten. Each answer retires one tracked request, another
  * method's first, so a tools/call stays tracked as long as possible. Once
- * an id that still counted an unanswered tools/call is evicted, that call
- * can no longer be told apart, so every later error answer is rewritten for
+ * any id is evicted, a late answer for it could be charged to another
+ * request with the same id, so every later error answer is rewritten for
  * the rest of the connection. The error code is kept. Results and notifications pass through unchanged.
  */
 export class RefusalTransport {
@@ -140,7 +139,7 @@ export class RefusalTransport {
     this._inner = inner
     /** @type {Map<string, { calls: number, others: number }>} in insertion order, oldest first */
     this._inFlight = new Map()
-    /** Set for good once an id that still counted a tools/call was evicted. */
+    /** Set for good once any id was evicted: answers can no longer be attributed. */
     this._lostCall = false
     /** @type {((message: any, extra?: any) => void) | undefined} */
     this.onmessage = undefined
@@ -163,9 +162,10 @@ export class RefusalTransport {
     let entry = this._inFlight.get(key)
     if (!entry) {
       if (this._inFlight.size >= MAX_TRACKED_IDS) {
-        const [oldest, evicted] = this._inFlight.entries().next().value
-        if (evicted.calls > 0) this._lostCall = true
-        this._inFlight.delete(oldest)
+        // Every tracked entry still has a request in flight, so its answer
+        // could later be charged to another entry with the same id.
+        this._lostCall = true
+        this._inFlight.delete(this._inFlight.keys().next().value)
       }
       entry = { calls: 0, others: 0 }
       this._inFlight.set(key, entry)
