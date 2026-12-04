@@ -158,6 +158,7 @@ export async function startFakeSftpServer({ files }) {
     pendingReads: 0,
     openHandles: 0,         // handles opened and not yet closed with CLOSE
     sftpRefused: 0,         // SFTP subsystem requests refused (refuseSftpSessions), cumulative
+    sftpHung: 0,            // SFTP subsystem requests left unanswered (hangSftpSessions), cumulative
     authAttempts: 0         // authentication requests of any method, cumulative
   }
 
@@ -166,6 +167,8 @@ export async function startFakeSftpServer({ files }) {
   let authGate = null
   // Number of SFTP subsystem requests still to refuse (see refuseSftpSessions).
   let refuseSftp = 0
+  // SFTP subsystem requests still to leave unanswered (see hangSftpSessions).
+  let hangSftp = 0
 
   function record(op, extra = {}) {
     events.ops.push({ op, ...extra })
@@ -317,6 +320,11 @@ export async function startFakeSftpServer({ files }) {
           })
         }
         session.on('sftp', (acc, rej) => {
+          if (hangSftp > 0) {
+            hangSftp--
+            events.sftpHung++
+            return // never answer: a hung SFTP subsystem
+          }
           if (refuseSftp > 0) {
             refuseSftp--
             events.sftpRefused++
@@ -343,6 +351,10 @@ export async function startFakeSftpServer({ files }) {
     /** Refuse the next `n` SFTP subsystem requests (the client's channel request fails). */
     refuseSftpSessions(n) {
       refuseSftp = n
+    },
+    /** Leave the next `n` SFTP subsystem requests unanswered (the client waits until it gives up). */
+    hangSftpSessions(n) {
+      hangSftp = n
     },
     /** Hold every authentication until the returned function is called. */
     holdAuthentication() {
@@ -505,15 +517,22 @@ export async function startCountingSink() {
  * A TCP forwarder on 127.0.0.1 that pipes each new connection to the current
  * target port. `retarget(port)` changes where later connections go, so a test
  * can put a server with a different host key behind the same registry entry.
+ * `stall()` discards the bytes of the connections open now, in both
+ * directions, without closing them: a connection that went silent (nothing,
+ * not even a keepalive, is answered). Closing either end still closes both.
  */
 export async function startTcpForwarder(targetPort) {
   let target = targetPort
   const sockets = new Set()
+  /** @type {Set<[import('net').Socket, import('net').Socket]>} */
+  const pairs = new Set()
   const server = createServer(inbound => {
     const outbound = connectTcp(target, '127.0.0.1')
+    const pair = [inbound, outbound]
     sockets.add(inbound)
     sockets.add(outbound)
-    const done = () => { inbound.destroy(); outbound.destroy(); sockets.delete(inbound); sockets.delete(outbound) }
+    pairs.add(pair)
+    const done = () => { inbound.destroy(); outbound.destroy(); sockets.delete(inbound); sockets.delete(outbound); pairs.delete(pair) }
     inbound.on('error', done).on('close', done)
     outbound.on('error', done).on('close', done)
     inbound.pipe(outbound)
@@ -524,6 +543,15 @@ export async function startTcpForwarder(targetPort) {
     host: '127.0.0.1',
     port: server.address().port,
     retarget(port) { target = port },
+    stall() {
+      for (const [inbound, outbound] of pairs) {
+        // Keep reading so an end or close is still seen, but discard the bytes.
+        inbound.unpipe(outbound)
+        outbound.unpipe(inbound)
+        inbound.resume()
+        outbound.resume()
+      }
+    },
     async close() {
       for (const s of sockets) s.destroy()
       await new Promise(resolve => server.close(() => resolve()))

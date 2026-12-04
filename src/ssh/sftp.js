@@ -49,9 +49,13 @@ function callback(fn) {
 function createDeadline(ms) {
   let timer = null
   let expired = false
+  // Aborted on expiry; src/ssh/client.js counts an expiry while the channel
+  // is being requested against the connection's health.
+  const controller = new AbortController()
   const expiry = new Promise((_, reject) => {
     timer = setTimeout(() => {
       expired = true
+      controller.abort()
       reject(new ToolError(ERROR_CODES.TIMEOUT))
     }, ms)
   })
@@ -60,6 +64,7 @@ function createDeadline(ms) {
   expiry.catch(() => {})
   return {
     get expired() { return expired },
+    signal: controller.signal,
     race: promise => Promise.race([promise, expiry]),
     clear: () => clearTimeout(timer)
   }
@@ -135,9 +140,10 @@ function createSession(channel, release, deadline, limits) {
       // Closing the channel ends the remote SFTP server process for this
       // session; there is no remote command to signal. Pending requests are
       // abandoned and rejected by the deadline or by ssh2. The channel's
-      // slot on the connection is given back at once.
+      // slot on the connection is given back at once, with the outcome the
+      // pool uses to replace a connection that keeps timing out.
       try { channel.end() } catch { /* channel already gone */ }
-      release()
+      release(deadline.expired ? 'timeout' : 'ok')
     }
   }
 }
@@ -170,7 +176,7 @@ export async function withSftpSession(serverId, work, options = {}) {
   const deadline = createDeadline(timeoutMs)
 
   try {
-    const opening = Promise.resolve().then(() => openSftpChannel(serverId))
+    const opening = Promise.resolve().then(() => openSftpChannel(serverId, { signal: deadline.signal }))
     let opened
     try {
       opened = await deadline.race(opening)

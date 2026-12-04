@@ -245,16 +245,20 @@ describe('cap on SFTP channels per server connection', () => {
     // A refused call does not extend the connection's idle time: no idle
     // timer is set while it runs.
     const timers = vi.spyOn(globalThis, 'setTimeout')
-    const err = await withSftpSession('fake-server', session => session.realpath(ROOT)).catch(e => e)
-    const idleTimers = timers.mock.calls.filter(([, ms]) => ms === IDLE_MS).length
-    timers.mockRestore()
-    expect(idleTimers).toBe(0)
-    expect(err).toBeInstanceOf(ToolError)
-    expect(err.code).toBe(ERROR_CODES.LIMIT)
-    expect(err.reason).toBe('limit_channels')
-    expect(err.message).toBe('E_LIMIT: A tool usage limit was reached.')
-    expect(fake.events.sftpSessionsOpened).toBe(opened)
-    g.open()
+    try {
+      const err = await withSftpSession('fake-server', session => session.realpath(ROOT)).catch(e => e)
+      const idleTimers = timers.mock.calls.filter(([, ms]) => ms === IDLE_MS).length
+      expect(idleTimers).toBe(0)
+      expect(err).toBeInstanceOf(ToolError)
+      expect(err.code).toBe(ERROR_CODES.LIMIT)
+      expect(err.reason).toBe('limit_channels')
+      expect(err.message).toBe('E_LIMIT: A tool usage limit was reached.')
+      expect(fake.events.sftpSessionsOpened).toBe(opened)
+    } finally {
+      // Whatever failed above, the held calls finish and the spy goes.
+      timers.mockRestore()
+      g.open()
+    }
     expect(await Promise.all(held)).toEqual(Array(MAX_CHANNELS_PER_SERVER).fill('done'))
     expect(channelsInUse('fake-server')).toBe(0)
     // All slots are usable again at once.
