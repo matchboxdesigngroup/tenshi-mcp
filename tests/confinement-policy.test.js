@@ -127,6 +127,8 @@ beforeAll(async () => {
       [`${DEMO}/swap-link.txt`]: { content: 'benign' },
       [`${DEMO}/swap-file.txt`]: { content: 'benign' },
       [`${DEMO}/swap-early.txt`]: { content: 'benign' },
+      [`${DEMO}/swap-owner.txt`]: { content: 'benign' },
+      [`${DEMO}/swap-group.txt`]: { content: 'benign' },
       [`${ROOT}/wp-content/plugins/swapdir/readme.txt`]: { content: 'benign' },
       '/srv/swap/secret-a.txt': { content: 'SWAP-CANARY-A' },
       '/srv/swap/secret-d.txt': { content: 'SWAP-CANARY-D' },
@@ -241,6 +243,17 @@ describe('swapped links and files (check then open)', () => {
     const target = `${DEMO}/swap-file.txt`
     fake.afterOp('LSTAT', target, () => fake.setEntry(target, { content: 'SWAP-OTHER-OWNER', uid: 0, gid: 0, perm: 0o600 }))
     await refused(readFileHandler({ site: 'policy.example', path: 'wp-content/plugins/demo/swap-file.txt' }))
+    expect(ops()).not.toContain('READ')
+    expect(fake.events.openHandles).toBe(0)
+  })
+
+  it.each([
+    ['owner', 'swap-owner.txt', { uid: 0 }],
+    ['group', 'swap-group.txt', { gid: 0 }]
+  ])('refuses a file replaced by one with only another %s (same type and mode) between lstat and open', async (_, name, owner) => {
+    const target = `${DEMO}/${name}`
+    fake.afterOp('LSTAT', target, () => fake.setEntry(target, { content: 'SWAP-SAME-MODE', ...owner }))
+    await refused(readFileHandler({ site: 'policy.example', path: `wp-content/plugins/demo/${name}` }))
     expect(ops()).not.toContain('READ')
     expect(fake.events.openHandles).toBe(0)
   })

@@ -10,6 +10,7 @@ import {
   readLogHandler,
   selectLines,
   WINDOW_BYTES,
+  LOOK_BEHIND_BYTES,
   MAX_OUTPUT_BYTES,
   MAX_LINE_CHARS,
   LINE_TRUNCATED_MARKER
@@ -62,6 +63,7 @@ const SITES = {
   'stream.example': { wordpressRoot: '/var/www/stream/public', logDir: '/var/log/sites/stream' },
   'escape.example': { wordpressRoot: '/var/www/escape/public', logDir: '/var/log/sites/escape.example' },
   'inside.example': { wordpressRoot: '/var/www/inside/public', logDir: '/var/log/sites/inside' },
+  'samedir.example': { wordpressRoot: '/var/www/samedir/public', logDir: '/var/log/sites/samedir' },
   'window.example': { wordpressRoot: '/var/www/window/public', logDir: '/var/log/sites/window' }
 }
 
@@ -89,6 +91,8 @@ beforeAll(async () => {
 
       '/var/www/inside/public/wp-content/debug.log': { symlink: '../logs/debug.log' },
       '/var/www/inside/public/logs/debug.log': { content: 'inside root\n' },
+      '/var/www/samedir/public/wp-content/debug.log': { symlink: 'other-notes.log' },
+      '/var/www/samedir/public/wp-content/other-notes.log': { content: 'SAME-DIRECTORY-NOTES\n' },
       '/var/log/sites/inside/inside.example.access.log': { content: 'SWAPPED-CONTENT\n', fstatType: 'fifo' },
 
       '/var/www/window/public/wp-content/debug.log': { content: WINDOW_LOG },
@@ -177,10 +181,10 @@ describe('read_log output shape and caps', () => {
   it('reads only the tail window of a large log', async () => {
     const size = Buffer.byteLength(BIG_DEBUG)
     const result = await readLogHandler({ site: 'big.example', log: 'debug', lines: 500 })
-    expect(fake.events.readBytesServed).toBeLessThanOrEqual(WINDOW_BYTES)
+    expect(fake.events.readBytesServed).toBeLessThanOrEqual(WINDOW_BYTES + LOOK_BEHIND_BYTES)
     const reads = fake.events.ops.filter(o => o.op === 'READ')
     expect(reads.length).toBeGreaterThan(0)
-    for (const r of reads) expect(r.offset).toBeGreaterThanOrEqual(size - WINDOW_BYTES)
+    for (const r of reads) expect(r.offset).toBeGreaterThanOrEqual(size - WINDOW_BYTES - LOOK_BEHIND_BYTES)
     expect(result.truncated.window).toBe(true)
     // The partial first line of the window is dropped.
     for (const line of result.content.split('\n')) expect(line).toMatch(/^line \d{6} x+$/)
@@ -297,6 +301,13 @@ describe('read_log confinement and refusals', () => {
     expect(fake.events.ops.filter(o => o.op === 'OPEN')).toEqual([])
   })
 
+  it('refuses a log that is a symlink to another file in the same directory, without sending OPEN', async () => {
+    const err = await failure({ site: 'samedir.example', log: 'debug', lines: 10 })
+    expect(err.message).toBe(NOT_AVAILABLE)
+    expect(JSON.stringify(err)).not.toContain('SAME-DIRECTORY-NOTES')
+    expect(fake.events.ops.filter(o => o.op === 'OPEN')).toEqual([])
+  })
+
   it.each([['unknown.example'], ['__proto__'], ['constructor'], ['toString'], ['hasOwnProperty']])(
     'refuses site %j before any connection or SFTP session', async site => {
       let err
@@ -337,7 +348,7 @@ describe('read_log confinement and refusals', () => {
 describe('read_log limits on the remote side', () => {
   it('stops an endless log at the window and closes the SFTP session', async () => {
     const result = await readLogHandler({ site: 'stream.example', log: 'debug', lines: 10 })
-    expect(fake.events.readBytesServed).toBeLessThanOrEqual(WINDOW_BYTES)
+    expect(fake.events.readBytesServed).toBeLessThanOrEqual(WINDOW_BYTES + LOOK_BEHIND_BYTES)
     expect(Buffer.byteLength(result.content)).toBeLessThanOrEqual(MAX_OUTPUT_BYTES)
     await fake.waitFor(() => fake.openSftpSessions() === 0)
   })

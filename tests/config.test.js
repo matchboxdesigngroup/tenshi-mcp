@@ -424,6 +424,8 @@ describe('loadRegistry roots', () => {
     ['two trailing slashes', '/var/www/example.com/public//'],
     ['a NUL byte', '/var/www/example.com\u0000/public'],
     ['a newline', '/var/www/example.com\n/public'],
+    ['a line separator', '/var/www/example.com\u2028/public'],
+    ['a paragraph separator', '/var/www/example.com\u2029/public'],
     ['a backslash', '/var/www\\example.com/public'],
     ['an empty string', ''],
     ['an over-long path', '/' + 'a'.repeat(1024)]

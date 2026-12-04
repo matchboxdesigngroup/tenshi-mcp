@@ -331,3 +331,45 @@ describe('credential redaction', () => {
     expect(Date.now() - started).toBeLessThan(1500)
   })
 })
+
+describe('isDenied: plugin data, credential data files and near names', () => {
+  it.each([
+    'wp-content/wflogs/config.php',
+    'wp-content/wflogs/config-synced.php',
+    'wp-content/w3tc-config/master.php',
+    'wp-content/uploads/backwpup-0a1b2c-logs/backwpup_log_x.html',
+    'api-keys.php.txt',
+    'api-keys.json',
+    'keys.txt',
+    'token.json',
+    'tokens.json',
+    'oauth-token.json',
+    'service-account.json',
+    'service-account-prod.json',
+    'pass.txt',
+    'logins.txt',
+    'env.php',
+    'wp-conf.php',
+    'wordpress-config.php',
+    'krb5.keytab',
+    'appendonly.aof',
+    'dump.rdb',
+    'wp-cli.local.yml',
+    'wp-cli.yml',
+    'WP-CON~1.PHP',
+    'notes.txt::$DATA'
+  ])('refuses %s', path => {
+    expect(isDenied(path)).toBe(true)
+  })
+
+  it.each([
+    'wp-content/plugins/demo/src/Token.php',
+    'wp-content/plugins/demo/class-api-keys.php',
+    'wp-content/plugins/demo/login.php',
+    'wp-content/plugins/demo/keys.php',
+    'wp-content/themes/demo/password-form.php',
+    'wp-content/uploads/2026/01/report.json'
+  ])('keeps %s', path => {
+    expect(isDenied(path)).toBe(false)
+  })
+})

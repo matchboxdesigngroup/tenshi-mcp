@@ -29,7 +29,10 @@ const SHAPES = {
   'a command-line password': 'mysqldump -uexample -pZq7cliSecret0 example_db',
   'a value on the next line': "define( 'DB_PASSWORD',\n  'Zq7multiLine0' );",
   'a secret far into a long line': 'a'.repeat(3000) + ' Bearer Zq7longLineSecret0',
-  'a secret beyond the look-ahead': 'a'.repeat(LOOKAHEAD_BYTES + 5000) + ' Bearer Zq7farSecret0'
+  'a secret beyond the look-ahead': 'a'.repeat(LOOKAHEAD_BYTES + 5000) + ' Bearer Zq7farSecret0',
+  // Rules that span far along a line: the look-ahead must cover them.
+  'a long URL password': `$url = 'scheme://exampleuser:${'Zq7' + 'p'.repeat(150)}@db.example.com/wp';`,
+  'a credential element with long attributes': `<db:secret ${'a="b" '.repeat(60)}>Zq7elementValue0</db:secret>`
 }
 
 function fileFor(shape) {
