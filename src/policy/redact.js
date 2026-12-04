@@ -39,7 +39,8 @@ const XML_ELEMENT = new RegExp(`<\\s{0,8}[\\w:.-]{0,40}?(?:${KEYWORDS})[\\w:.-]{
 const XML_CLOSING = new RegExp(`<\\/\\s{0,8}[\\w:.-]{0,40}?(?:${KEYWORDS})[\\w:.-]{0,40}\\s{0,8}>`, 'i')
 // Database connections whose credentials are positional arguments:
 // mysqli_connect('host', 'user', 'secret'), new PDO($dsn, 'user', 'secret'), new wpdb(...).
-const POSITIONAL_CREDENTIALS = /(?:\b(?:mysqli?_(?:real_)?connect|mysql_pconnect|pg_p?connect|new\s{1,8}\\?(?:PDO|mysqli|wpdb))|->\s{0,8}real_connect|\bPDO::connect)\s{0,8}\(/i
+// An empty argument list (the function name in a PHP warning) is not a call with credentials.
+const POSITIONAL_CREDENTIALS = /(?:\b(?:mysqli?_(?:real_)?connect|mysql_pconnect|pg_p?connect|new\s{1,8}\\?(?:PDO|mysqli|wpdb))|->\s{0,8}real_connect|\bPDO::connect)\s{0,8}\((?!\s{0,8}\))/i
 // PuTTY key files: the number of private key lines follows this header.
 const PRIVATE_LINES = /^\s{0,8}Private-Lines:\s{0,8}(\d{1,3})\s{0,8}$/i
 const CLI_PASSWORD_COMMAND = /\b(?:mysql\w{0,16}|mariadb\w{0,16}|sshpass)\b/i
@@ -51,13 +52,12 @@ const RULES = [
   line => SERIALIZED.test(line),
   // Credential-like query-string parameters: ?key=..., &sig=..., &code=..., ?pw=...
   line => /[?&;][\w.-]{0,64}?(?:key|token|sig|signature|secret|pass|pwd|pw|auth|nonce|code|hash|session|sid)[\w.-]{0,32}=[^&\s#]/i.test(line),
-  // Any user information in a URL: scheme://user:password@, scheme://:password@, scheme://token@,
-  // and a password that contains a slash (scheme://user:pa/ss@). An @ later in the
-  // path (package@version, /@handle) is not user information.
-  line => /[a-z][a-z0-9+.-]{0,20}:\/\/[^\s/@]{1,512}@/i.test(line),
-  line => /[a-z][a-z0-9+.-]{0,20}:\/\/[^\s/@:]{0,256}:[^\s@]{1,512}@/i.test(line),
-  // User information without a scheme: user:password@host (not mailto: links)
-  line => /(?:^|[\s'"(=,])(?!mailto:)[\w.+-]{1,64}:[^\s@:/'"<>]{1,256}@[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){0,8}\b/i.test(line),
+  // Any user information in a URL (see urlUserInfo)
+  line => urlUserInfo(line),
+  // User information without a scheme: user:password@host, where the host is a
+  // name that starts with a letter or a dotted IPv4 address (not mailto: or sip:
+  // links, not font parameters such as family=Name:wght@400)
+  line => /(?:^|[\s'"(=,])(?!(?:mailto|sips?):)[\w.+-]{1,64}:[^\s@:/'"<>]{1,256}@(?:[a-z][a-z0-9-]{0,62}(?:\.[a-z0-9-]{1,63}){0,8}|\d{1,3}(?:\.\d{1,3}){3})\b/i.test(line),
   // Webhook URLs whose path is the secret
   line => /\b(?:hooks\.slack\.com\/(?:services|workflows|triggers)\/|discord(?:app)?\.com\/api\/webhooks\/|[\w-]{1,63}\.webhook\.office\.com\/|outlook\.office\.com\/webhook\/|hooks\.zapier\.com\/hooks\/|api\.telegram\.org\/bot)/i.test(line),
   // WordPress and WooCommerce authentication cookies (name_<hash> => user|expiry|token|hmac)
@@ -86,6 +86,63 @@ const RULES = [
   // A line that is only base64 with mixed case and digits, as in a key body
   line => /^(?=[^A-Z]*[A-Z])(?=[^a-z]*[a-z])(?=[^0-9]*[0-9])\s*[A-Za-z0-9+/]{40,}={0,2}\s*$/.test(line)
 ]
+
+const WHITESPACE = /\s/
+const SCHEME_CHAR = /[a-z0-9+.-]/i
+const LETTER = /[a-z]/i
+const PORT = /^\d{1,5}(?:[/?#\s]|$)/
+
+/**
+ * True when a URL in the line carries user information: scheme://user:password@,
+ * scheme://:password@, scheme://token@, and a password that contains a slash
+ * (scheme://user:pa/ss@). An @ later in the path (package@version, /@handle,
+ * host:port/@path) is not user information.
+ *
+ * Written as one pass instead of a regular expression: a pattern that scans
+ * ahead from every scheme-like position costs its look-ahead once per
+ * position. Here the next stop character after every index is computed once,
+ * right to left, so each "://" costs a bounded look-back (the scheme, at most
+ * 21 characters) and constant work, and the whole line is linear.
+ * @param {string} line
+ */
+function urlUserInfo(line) {
+  let k = line.indexOf('://')
+  if (k === -1) return false
+  const n = line.length
+  // First index at or after i of: whitespace, '/' or '@' (user part);
+  // whitespace, '/', '@' or ':' (user name); whitespace or '@' (password).
+  const toUser = new Int32Array(n + 1)
+  const toName = new Int32Array(n + 1)
+  const toAt = new Int32Array(n + 1)
+  toUser[n] = toName[n] = toAt[n] = n
+  for (let i = n - 1; i >= 0; i--) {
+    const c = line[i]
+    const stop = c === '@' || WHITESPACE.test(c)
+    toAt[i] = stop ? i : toAt[i + 1]
+    toUser[i] = stop || c === '/' ? i : toUser[i + 1]
+    toName[i] = stop || c === '/' || c === ':' ? i : toName[i + 1]
+  }
+  for (; k !== -1; k = line.indexOf('://', k + 1)) {
+    // A scheme: a letter and up to 20 scheme characters right before "://".
+    let scheme = false
+    for (let j = k - 1; j >= 0 && j >= k - 21 && SCHEME_CHAR.test(line[j]); j--) {
+      if (LETTER.test(line[j])) { scheme = true; break }
+    }
+    if (!scheme) continue
+    const start = k + 3
+    if (start >= n) break
+    // scheme://user@ or scheme://user:password@ with no slash before the @
+    const user = toUser[start]
+    if (user < n && line[user] === '@' && user > start && user - start <= 512) return true
+    // scheme://user:pa/ss@, unless the colon starts a port (host:8443/@path)
+    const colon = toName[start]
+    if (colon < n && line[colon] === ':' && colon - start <= 256 && !PORT.test(line.slice(colon + 1, colon + 7))) {
+      const at = toAt[colon + 1]
+      if (at < n && line[at] === '@' && at > colon + 1 && at - colon - 1 <= 512) return true
+    }
+  }
+  return false
+}
 
 const BLOCK_BEGIN = /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/i
 const BLOCK_END = /-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/i
@@ -127,7 +184,7 @@ function unicodeUnescape(line) {
 /**
  * The forms of a line the rules look at: the line itself and, when it has
  * them, its percent-decoded forms (an access log's redirect_to=...%3Ftoken%3D...,
- * also encoded twice), its \uXXXX-decoded form and its form without NUL
+ * decoded up to three times), its \uXXXX-decoded form and its form without NUL
  * characters (UTF-16 text read as UTF-8). A line is redacted when any form
  * matches a rule.
  * @param {string} line

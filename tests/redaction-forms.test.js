@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { redactLines, REDACTED_LINE, MAX_VALUE_LINES } from '../src/policy/redact.js'
-import { selectFromTail, LOOK_BEHIND_BYTES } from '../src/tools/read-log.js'
+import { selectFromTail, selectLines, LOOK_BEHIND_BYTES } from '../src/tools/read-log.js'
 
 // More credential forms seen in WordPress files and logs. Synthetic values
 // only; every one contains the marker Zq7, and URL- or token-like values are
@@ -30,6 +30,8 @@ describe('credential redaction: more single-line forms', () => {
     ['a bot API URL', join('GET https://api.', 'telegram.org/bot1:Zq7BOT/getMe')],
     ['user information with a slash in the password', 'scheme://example:Zq7/SLASH9@db.example.com/x'],
     ['user information without a scheme', 'proxy example:Zq7PROXY@proxy.example.com:3128'],
+    ['user information without a scheme and an address host', 'proxy example:Zq7PROXY@192.0.2.10:3128'],
+    ['user information with a numeric password', 'https://example:8443@db.example.com/'],
     ['a long key name after the keyword', `${'password_' + 'x'.repeat(50)} = Zq7LONG`],
     ['a tab-separated export', 'password\tZq7TSV'],
     ['a short password parameter', 'GET /x?pw=Zq7PW HTTP/1.1'],
@@ -54,7 +56,15 @@ describe('credential redaction: more single-line forms', () => {
     ['a mailto link', '<a href="mailto:office@example.com">Write to us</a>'],
     ['a package URL with a version', "wp_enqueue_script('x', 'https://cdn.example.net/npm/pkg@1.2.3/dist/x.min.js');"],
     ['a profile URL with an @ in the path', 'Referer: https://video.example.com/@channel'],
-    ['a URL with a port', 'GET https://example.com:8443/path HTTP/1.1']
+    ['a URL with a port', 'GET https://example.com:8443/path HTTP/1.1'],
+    ['a URL with a port and an @ in the path', 'Referer: https://example.com:8443/@channel'],
+    ['a development server referer', '"GET /x HTTP/1.1" 200 1 "http://localhost:5173/@vite/client" "-"'],
+    ['a URL with a port and an address in the query', 'GET http://example.com:8080/?email=a@example.com HTTP/1.1'],
+    ['a font stylesheet URL', '<link href="https://fonts.example.com/css2?family=Inter:wght@400;700&display=swap" rel="stylesheet">'],
+    ['a font stylesheet URL with axes', 'https://fonts.example.com/css?family=Open+Sans:ital,wght@0,400'],
+    ['a SIP address', 'call sip:alice@example.com'],
+    ['a database connection warning', 'PHP Warning:  mysqli_real_connect(): (HY000/2002): Connection refused in /var/www/wp-includes/class-wpdb.php on line 1'],
+    ['an undefined connection function', 'PHP Fatal error:  Uncaught Error: Call to undefined function mysql_connect()']
   ])('keeps %s', (_, line) => {
     expect(redactLines([line])).toEqual({ lines: [line], redacted: [false], count: 0 })
   })
@@ -66,7 +76,8 @@ describe('credential redaction: values over several lines', () => {
     ['a closing tag whose opening is above the text', [`  ${MARK}xml`, '</Password>', 'after'], [true, true, false]],
     ['a quoted value over two lines', [`$password = '${MARK}1`, `${MARK}2tail';`, 'after'], [true, true, false]],
     ['a connection call over several lines', ['$link = mysqli_connect(', "  'db.example.com',", "  'example',", `  '${MARK}POS'`, ');', 'after'], [true, true, true, true, true, false]],
-    ['a PuTTY private key body', ['Private-Lines: 3', 'AAAA', 'BBBB', `${MARK}=`, 'Private-MAC: x'], [false, true, true, true, false]]
+    ['a PuTTY private key body', ['Private-Lines: 3', 'AAAA', 'BBBB', `${MARK}=`, 'Private-MAC: x'], [false, true, true, true, false]],
+    ['a long PuTTY private key body', ['Private-Lines: 40', ...Array(40).fill(`${MARK}=`), 'Private-MAC: x'], [false, ...Array(40).fill(true), false]]
   ])('redacts %s', (_, lines, expected) => {
     expect(redactLines(lines).redacted).toEqual(expected)
   })
@@ -93,7 +104,9 @@ describe('credential redaction: values over several lines', () => {
     ['tabs after keywords', 'token\t'],
     ['scheme separators with a colon', 'a://:'],
     ['scheme separators with a path', 'a://x/'],
-    ['mailto prefixes', ' mailto:']
+    ['mailto prefixes', ' mailto:'],
+    ['long scheme-like runs', 'a'.repeat(21) + '://'],
+    ['scheme-like runs with a port', 'a://a:1/']
   ])('stays linear on a 1 MB line of %s', (_, unit) => {
     const line = unit.repeat(Math.ceil(1024 * 1024 / unit.length)) + '!'
     const started = Date.now()
@@ -135,5 +148,24 @@ describe('read_log: redaction does not depend on where the window starts', () =>
     expect(selectFromTail(file, 4, 4, { lines: 10 }).lines).toEqual(['ccc', 'ddd'])
     expect(selectFromTail(file.subarray(5), 5, 0, { lines: 10 }).lines).toEqual(['ccc', 'ddd'])
     expect(selectFromTail(file, 5, 5, { lines: 10 }).lines).toEqual(['ccc', 'ddd'])
+  })
+})
+
+describe('redaction time on a full read_log window', () => {
+  // 32 lines of about 8 KB (the longest request line common servers accept)
+  // fill the 256 KiB window; a percent escape and a unicode escape make the
+  // rules look at decoded forms of every line too.
+  it.each([
+    ['long scheme-like runs', 'a'.repeat(21) + '://'],
+    ['scheme separators with a colon', 'a://:'],
+    ['user information', 'a:b@'],
+    ['query parameters', '&token']
+  ])('stays fast on access log lines of %s', (_, unit) => {
+    const line = '203.0.113.5 - - [01/Jan/2026:00:00:00 +0000] "GET /%25250\\u0061' +
+      unit.repeat(Math.ceil(7900 / unit.length)) + ' HTTP/1.1" 414 0 "-" "-"'
+    const text = Array.from({ length: 33 }, () => line).join('\n')
+    const started = Date.now()
+    selectLines(text, {})
+    expect(Date.now() - started).toBeLessThan(1000)
   })
 })
