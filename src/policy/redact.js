@@ -39,7 +39,7 @@ const XML_ELEMENT = new RegExp(`<\\s{0,8}[\\w:.-]{0,40}?(?:${KEYWORDS})[\\w:.-]{
 const XML_CLOSING = new RegExp(`<\\/\\s{0,8}[\\w:.-]{0,40}?(?:${KEYWORDS})[\\w:.-]{0,40}\\s{0,8}>`, 'i')
 // Database connections whose credentials are positional arguments:
 // mysqli_connect('host', 'user', 'secret'), new PDO($dsn, 'user', 'secret'), new wpdb(...).
-const POSITIONAL_CREDENTIALS = /\b(?:mysqli?_(?:real_)?connect|mysql_pconnect|pg_p?connect|new\s{1,8}\\?(?:PDO|mysqli|wpdb))\s{0,8}\(/i
+const POSITIONAL_CREDENTIALS = /(?:\b(?:mysqli?_(?:real_)?connect|mysql_pconnect|pg_p?connect|new\s{1,8}\\?(?:PDO|mysqli|wpdb))|->\s{0,8}real_connect|\bPDO::connect)\s{0,8}\(/i
 // PuTTY key files: the number of private key lines follows this header.
 const PRIVATE_LINES = /^\s{0,8}Private-Lines:\s{0,8}(\d{1,3})\s{0,8}$/i
 const CLI_PASSWORD_COMMAND = /\b(?:mysql\w{0,16}|mariadb\w{0,16}|sshpass)\b/i
@@ -51,13 +51,15 @@ const RULES = [
   line => SERIALIZED.test(line),
   // Credential-like query-string parameters: ?key=..., &sig=..., &code=..., ?pw=...
   line => /[?&;][\w.-]{0,64}?(?:key|token|sig|signature|secret|pass|pwd|pw|auth|nonce|code|hash|session|sid)[\w.-]{0,32}=[^&\s#]/i.test(line),
-  // Any user information in a URL: scheme://user:password@, scheme://:password@, scheme://token@
-  // (a password may contain a slash)
-  line => /[a-z][a-z0-9+.-]{0,20}:\/\/[^\s@]{1,512}@/i.test(line),
-  // User information without a scheme: user:password@host
-  line => /(?:^|[\s'"(=,])[\w.+-]{1,64}:[^\s@:/'"<>]{1,256}@[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){0,8}\b/i.test(line),
+  // Any user information in a URL: scheme://user:password@, scheme://:password@, scheme://token@,
+  // and a password that contains a slash (scheme://user:pa/ss@). An @ later in the
+  // path (package@version, /@handle) is not user information.
+  line => /[a-z][a-z0-9+.-]{0,20}:\/\/[^\s/@]{1,512}@/i.test(line),
+  line => /[a-z][a-z0-9+.-]{0,20}:\/\/[^\s/@:]{0,256}:[^\s@]{1,512}@/i.test(line),
+  // User information without a scheme: user:password@host (not mailto: links)
+  line => /(?:^|[\s'"(=,])(?!mailto:)[\w.+-]{1,64}:[^\s@:/'"<>]{1,256}@[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){0,8}\b/i.test(line),
   // Webhook URLs whose path is the secret
-  line => /\b(?:hooks\.slack\.com\/(?:services|workflows|triggers)\/|discord(?:app)?\.com\/api\/webhooks\/|[\w-]{1,63}\.webhook\.office\.com\/|outlook\.office\.com\/webhook\/)/i.test(line),
+  line => /\b(?:hooks\.slack\.com\/(?:services|workflows|triggers)\/|discord(?:app)?\.com\/api\/webhooks\/|[\w-]{1,63}\.webhook\.office\.com\/|outlook\.office\.com\/webhook\/|hooks\.zapier\.com\/hooks\/|api\.telegram\.org\/bot)/i.test(line),
   // WordPress and WooCommerce authentication cookies (name_<hash> => user|expiry|token|hmac)
   line => /\b(?:wordpress_logged_in|wordpress_sec|wp_woocommerce_session|wordpress)_[0-9a-f]{16,}/i.test(line),
   line => POSITIONAL_CREDENTIALS.test(line),
@@ -136,8 +138,13 @@ function formsOf(line) {
     const once = percentDecode(line)
     if (once !== line) {
       forms.push(once)
-      const twice = percentDecode(once)
-      if (twice !== once) forms.push(twice)
+      let decoded = once
+      for (let round = 2; round <= 3; round++) {
+        const next = percentDecode(decoded)
+        if (next === decoded) break
+        forms.push(next)
+        decoded = next
+      }
     }
   }
   if (line.includes('\\u')) forms.push(unicodeUnescape(line))
@@ -156,8 +163,9 @@ function formsOf(line) {
  *     closing tag;
  *   - a positional-credentials call whose argument list is not closed on the
  *     line: every line up to the closing parenthesis;
- *   - a PuTTY Private-Lines header: that many lines.
- * Every multi-line form stops after MAX_VALUE_LINES lines.
+ *   - a PuTTY Private-Lines header: that many lines (at most 64).
+ * A quoted string, an XML element or a call stops after MAX_VALUE_LINES
+ * lines; a YAML block scalar runs to the first line not indented deeper.
  * @param {string} line
  */
 function continuationAfter(line) {

@@ -53,7 +53,7 @@ const DENIED_DATA_STEMS = new Set([
   'keys', 'api-keys', 'api_keys', 'apikeys', 'token', 'tokens', 'oauth-token', 'oauth_token', 'oauth-tokens',
   'access-token', 'access_token', 'pass', 'logins', 'wp-cli'
 ])
-const DENIED_DATA_STEM_PREFIXES = ['service-account', 'service_account', 'oauth-token', 'api-key', 'api_key']
+const DENIED_DATA_STEM_PREFIXES = ['service-account', 'service_account', 'oauth-token', 'api-key', 'api_key', 'client_secret', 'client-secret']
 const DATA_EXTENSIONS = new Set(['txt', 'json', 'yml', 'yaml', 'ini', 'csv', 'xml', 'conf', 'cfg', 'toml', 'properties', 'dat'])
 
 /** Directories that hold plugin settings with keys or credentials (security plugin data, cache plugin config). */
@@ -69,7 +69,7 @@ const ENVIRONMENT_WORDS = new Set([
 ])
 
 /** Exact file names that are never served. */
-const DENIED_NAMES = new Set(['auth.json', 'env.php'])
+const DENIED_NAMES = new Set(['auth.json', 'env.php', 'api-keys.php', 'api_keys.php', 'apikeys.php'])
 
 // C0 and C1 controls, DEL, and format characters (bidirectional overrides,
 // zero-width characters): never part of a path this server serves.
@@ -113,8 +113,9 @@ function isDeniedSegment(segment, isLast, trustedPrefix) {
   // cloud credentials, editor swap files, server auth files.
   if (name.startsWith('.')) return true
   // WordPress configuration and its copies (wp-config.php.bak, wp_config.php, wp.config.php, ...).
-  // Also near names: wp-conf.php, wordpress-config.php.
-  if (/(?:wp|wordpress)[-_. ]?conf/.test(name)) return true
+  if (/wp[-_. ]?config/.test(name)) return true
+  // Near names (wp-conf.php, wordpress-config.php), but not wp-confirm or wordpress-conference.
+  if (/(?:wp|wordpress)[-_. ]?conf(?:ig)?(?![a-z])/.test(name)) return true
   if (DENIED_DIRECTORY_NAMES.has(name)) return true
   // Short (8.3) aliases and alternate data streams of other file systems: WP-CON~1.PHP, x.txt::$DATA.
   if (/~\d/.test(name) || name.includes('::')) return true

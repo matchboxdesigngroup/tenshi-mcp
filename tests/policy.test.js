@@ -346,6 +346,8 @@ describe('isDenied: plugin data, credential data files and near names', () => {
     'oauth-token.json',
     'service-account.json',
     'service-account-prod.json',
+    'client_secret_0000-example.apps.example.json',
+    'api-keys.php',
     'pass.txt',
     'logins.txt',
     'env.php',
@@ -368,7 +370,11 @@ describe('isDenied: plugin data, credential data files and near names', () => {
     'wp-content/plugins/demo/login.php',
     'wp-content/plugins/demo/keys.php',
     'wp-content/themes/demo/password-form.php',
-    'wp-content/uploads/2026/01/report.json'
+    'wp-content/uploads/2026/01/report.json',
+    'wp-content/plugins/wp-confirm-email/confirm.php',
+    'wp-content/plugins/demo/class-wp-conflict.php',
+    'wp-content/plugins/wp-confetti/confetti.php',
+    'wp-content/plugins/wordpress-conference/schedule.php'
   ])('keeps %s', path => {
     expect(isDenied(path)).toBe(false)
   })

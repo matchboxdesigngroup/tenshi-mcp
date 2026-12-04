@@ -120,6 +120,15 @@ const BODY = Array.from({ length: Math.ceil((WINDOW_BYTES + 2048) / 65) },
   (_, i) => `Ab3${String(i).padStart(6, '0')}`.padEnd(64, 'xY9')).join('\n')
 const KEY_LOG = 'x\n'.repeat(50) + '-----BEGIN PRIVATE KEY-----\n' + BODY + '\nZq7s=\n-----END PRIVATE KEY-----\nafter\n'
 
+// An access log whose window starts inside the first line of a YAML block
+// scalar whose key is in the look-behind: the second value line is complete
+// in the window and is redacted only because the key is read too.
+const YAML_KEY = 'secret: |\n'
+const YAML_FIRST = '  Zq7yamlFirst0\n'
+const YAML_SECOND = '  Zq7yamlSecond0\n'
+const YAML_TAIL = filler(WINDOW_BYTES + 4 - YAML_FIRST.length - YAML_SECOND.length - 'tail end\n'.length) + 'tail end\n'
+const YAML_LOG = HEAD + YAML_KEY + YAML_FIRST + YAML_SECOND + YAML_TAIL
+
 const CUT_FILE = fileFor(SHAPES['URL credentials'])
 
 let fake
@@ -131,6 +140,7 @@ beforeAll(async () => {
       [`${ROOT}/wp-content/plugins/demo/conn.php`]: { content: CUT_FILE },
       [`${ROOT}/wp-content/debug.log`]: { content: ASSIGN_LOG },
       [`${LOGS}/cut.example.error.log`]: { content: KEY_LOG },
+      [`${LOGS}/cut.example.access.log`]: { content: YAML_LOG },
       [`${LOGS}/backup.example.org.error.log`]: { content: 'ordinary error line\n' },
       [`${ROOT}/wp-content/plugins/demo/backup.example.org.error.log`]: { content: 'x\n' }
     }
@@ -182,6 +192,18 @@ describe('read_log windows', () => {
     expect(probe.returnedLines).toBe(0)
     const all = await readLogHandler({ site: 'cut.example', log: 'debug', lines: 500 })
     expectNoSecret(all.content)
+  })
+
+  it('reads the look-behind: a value line whose key is before the window is redacted', async () => {
+    // Fixture sanity: the window starts inside the first value line, so the
+    // key line lies wholly before the window.
+    const windowStart = Buffer.byteLength(YAML_LOG) - WINDOW_BYTES
+    expect(windowStart).toBe(HEAD.length + YAML_KEY.length + 4)
+    const probe = await readLogHandler({ site: 'cut.example', log: 'access', lines: 500, filter: 'Zq7' })
+    expect(probe.returnedLines).toBe(0)
+    const all = await readLogHandler({ site: 'cut.example', log: 'access', lines: 500 })
+    expectNoSecret(all.content)
+    expect(all.content).not.toContain('secret: |')
   })
 
   it('redacts every key line, including a short last one, when the window starts inside a key block', async () => {

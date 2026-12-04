@@ -17,12 +17,17 @@ describe('credential redaction: more single-line forms', () => {
     ['a store session cookie', join('wp_woocommerce_session_', '0123456789abcdef0123456789abcdef', '=1||Zq7')],
     ['positional database credentials', "$link = mysqli_connect('db.example.com', 'example', 'Zq7POS', 'wp');"],
     ['a PDO connection', "$pdo = new PDO($dsn, 'example', 'Zq7POS');"],
+    ['a PDO connect call', "$pdo = PDO::connect($dsn, 'example', 'Zq7POS');"],
+    ['a mysqli method connection', "$mysqli->real_connect('db.example.com', 'example', 'Zq7POS', 'wp');"],
     ['a wpdb connection', "$db = new wpdb('example', 'Zq7POS', 'wp', 'localhost');"],
     ['a chat webhook URL', join('notify https://hooks.', 'slack.com/services/', 'T000/B000/Zq7HOOK')],
     ['another chat webhook URL', join('post https://discord.com/api/', 'webhooks/1/Zq7HOOK')],
     ['a percent-encoded nested token', 'GET /wp-login.php?redirect_to=https%3A%2F%2Fexample.com%2Fx%3Ftoken%3DZq7ENC HTTP/1.1'],
     ['percent-encoded user information', 'GET /go?u=https%3A%2F%2Fexample%3AZq7ENC%40host.example.com HTTP/1.1'],
     ['twice percent-encoded', 'GET /go?next=%252Fx%253Ftoken%253DZq7ENC HTTP/1.1'],
+    ['three times percent-encoded', 'GET /go?next=%25252Fx%25253Ftoken%25253DZq7ENC HTTP/1.1'],
+    ['an automation webhook URL', join('post https://hooks.', 'zapier.com/hooks/catch/1/Zq7HOOK/')],
+    ['a bot API URL', join('GET https://api.', 'telegram.org/bot1:Zq7BOT/getMe')],
     ['user information with a slash in the password', 'scheme://example:Zq7/SLASH9@db.example.com/x'],
     ['user information without a scheme', 'proxy example:Zq7PROXY@proxy.example.com:3128'],
     ['a long key name after the keyword', `${'password_' + 'x'.repeat(50)} = Zq7LONG`],
@@ -45,7 +50,11 @@ describe('credential redaction: more single-line forms', () => {
     ['a time and an address', 'at 12:30 contact ops@example.com'],
     ['an encoded ordinary path', 'GET /wp-content/uploads/a%20b.png HTTP/1.1'],
     ['an ordinary function call', "$x = wp_remote_get('https://example.com/api');"],
-    ['an escaped ordinary word', '{"\\u0074itle": "hello"}']
+    ['an escaped ordinary word', '{"\\u0074itle": "hello"}'],
+    ['a mailto link', '<a href="mailto:office@example.com">Write to us</a>'],
+    ['a package URL with a version', "wp_enqueue_script('x', 'https://cdn.example.net/npm/pkg@1.2.3/dist/x.min.js');"],
+    ['a profile URL with an @ in the path', 'Referer: https://video.example.com/@channel'],
+    ['a URL with a port', 'GET https://example.com:8443/path HTTP/1.1']
   ])('keeps %s', (_, line) => {
     expect(redactLines([line])).toEqual({ lines: [line], redacted: [false], count: 0 })
   })
@@ -81,7 +90,10 @@ describe('credential redaction: values over several lines', () => {
     ['cookie names', 'wordpress_'],
     ['connection calls', 'new PDO('],
     ['closing tags', '</pass>'],
-    ['tabs after keywords', 'token\t']
+    ['tabs after keywords', 'token\t'],
+    ['scheme separators with a colon', 'a://:'],
+    ['scheme separators with a path', 'a://x/'],
+    ['mailto prefixes', ' mailto:']
   ])('stays linear on a 1 MB line of %s', (_, unit) => {
     const line = unit.repeat(Math.ceil(1024 * 1024 / unit.length)) + '!'
     const started = Date.now()
