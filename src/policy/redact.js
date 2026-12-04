@@ -109,6 +109,8 @@ function urlUserInfo(line) {
   let k = line.indexOf('://')
   if (k === -1) return false
   const n = line.length
+  // Three arrays of the line's length (about 12 bytes per character), only for
+  // lines with "://"; read_log and read_file bound the text a call classifies.
   // First index at or after i of: whitespace, '/' or '@' (user part);
   // whitespace, '/', '@' or ':' (user name); whitespace or '@' (password).
   const toUser = new Int32Array(n + 1)
