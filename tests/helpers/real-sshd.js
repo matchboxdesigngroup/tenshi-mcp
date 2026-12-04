@@ -9,11 +9,15 @@ import { opensshFingerprint } from './fake-sftp-server.js'
 // (no root), listening on 127.0.0.1 and an ephemeral port, with a throwaway
 // host key (pinned by the registry the test writes) and client key generated
 // for this run in a temporary directory that is removed afterwards. The
-// account is locked down the way the platform ADR asks of target hosts, as
-// far as an unprivileged server can: `restrict` in authorized_keys, public
-// key only, a forced read-only `internal-sftp`, no forwarding, no TTY.
-// ChrootDirectory needs root, so the site tree is a synthetic tree inside the
-// temporary directory instead.
+// account is locked down the way the README checklist "SSH account
+// lockdown" asks of target hosts, as far as an unprivileged server can:
+// `restrict` and `from=` in authorized_keys, public key only, a forced read-only
+// `internal-sftp -R` (so no shell or command ever starts), no TCP, socket,
+// agent or X11 forwarding, no TTY, no user rc file. ChrootDirectory needs
+// root, so the site tree is a synthetic tree inside the temporary directory
+// instead, and the account is the current user, whose login shell the test
+// cannot change (the forced internal-sftp never starts it).
+// tests/sshd-fixture.test.js checks that the lockdown holds.
 //
 // Local runs skip the fixture when sshd or ssh-keygen is missing. In CI
 // (CI=true, as GitHub Actions sets it) or with TENSHI_MCP_REQUIRE_SSHD=1 it
@@ -70,7 +74,9 @@ export async function startRealSshd({ prepare } = {}) {
   mkdirSync(etc)
   const hostPublic = keygen(tools.keygen, join(etc, 'host_key'))
   const clientPublic = keygen(tools.keygen, join(etc, 'client_key'))
-  writeFileSync(join(etc, 'authorized_keys'), `restrict ${clientPublic}\n`, { mode: 0o600 })
+  // Key options as the checklist asks: `restrict` and a source restriction
+  // (the only source here is the loopback address the tests connect from).
+  writeFileSync(join(etc, 'authorized_keys'), `restrict,from="127.0.0.1" ${clientPublic}\n`, { mode: 0o600 })
   await prepare?.(base)
 
   const user = userInfo().username
@@ -93,13 +99,16 @@ export async function startRealSshd({ prepare } = {}) {
       'PasswordAuthentication no',
       'KbdInteractiveAuthentication no',
       `AllowUsers ${user}`,
+      'DisableForwarding yes',
       'AllowTcpForwarding no',
       'AllowStreamLocalForwarding no',
+      'AllowAgentForwarding no',
       'GatewayPorts no',
       'X11Forwarding no',
       'PermitTTY no',
       'PermitTunnel no',
       'PermitUserEnvironment no',
+      'PermitUserRC no',
       'Subsystem sftp internal-sftp',
       'ForceCommand internal-sftp -R',
       'LogLevel DEBUG1',
