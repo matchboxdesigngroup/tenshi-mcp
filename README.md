@@ -90,7 +90,7 @@ A registry with an invalid site name, root or `allow` refuses to load, like a mi
 
 #### Host-key pins
 
-Every server must list the SHA-256 fingerprints of its SSH host key in `hostKeys`. On every new connection, including a reconnect after a dropped or idle connection, the key the server presents is checked against these pins during the key exchange, before any authentication is sent. A key that matches no pin is refused with `E_HOST_KEY`. There is no trust on first use, no environment variable and no setting that turns the check off.
+Every server must list the SHA-256 fingerprints of its SSH host key in `hostKeys`. On every new connection, including a reconnect after a dropped or idle connection and a connection replaced as unhealthy (see [Connection behavior](#connection-behavior)), the key the server presents is checked against these pins during the key exchange, before any authentication is sent. A key that matches no pin is refused with `E_HOST_KEY`. There is no trust on first use, no environment variable and no setting that turns the check off.
 
 The registry refuses to load, and the server does not start, if any server has no `hostKeys`, an empty list, more than five entries, a duplicate (after normalising), or an entry that is not in the `SHA256:<base64>` form. Hex digests and MD5 or SHA1 fingerprints are refused. The error names the server id and the field, never the value. The base64 part may carry its `=` padding or not; it is stored without.
 
@@ -282,7 +282,7 @@ Caps on tool usage (tenshi#25), in `src/limits.js` and `src/ssh/client.js`. A ca
 - The job id is the one the audit log records: `params._meta["tenshi/jobId"]` matching `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$` (see "Job id" under [Audit log](#audit-log)). Calls without a valid job id (interactive use) get only the first two caps.
 - A call counts toward its job when it is admitted, whatever its outcome, including calls the SDK refuses inside the dispatcher (unknown tool, invalid arguments). Bytes are the UTF-8 bytes of all text content returned, error texts included, counted as the caller receives them. `E_LIMIT` refusals count as neither calls nor bytes. A `tools/call` the SDK refuses before the dispatcher (malformed request, task creation) runs no tool code and is not counted.
 - At most 1024 job ids are tracked (`MAX_TRACKED_JOBS`); the least recently used one is dropped first. Only an admitted call adds or refreshes a job id; a refused call changes neither the tracked ids nor their order. A dropped job's counts are reset, also while it has calls running: if it calls again it starts from zero.
-- A channel slot is taken before the channel is requested and given back when the call closes the channel (on success, failure and timeout, also when the channel opens only after the call timed out), when the channel closes on its own (for example the connection ended), or when the channel request fails. A call refused for this cap does not extend the connection's idle time.
+- A channel slot is taken before the channel is requested and given back when the call closes the channel (on success, failure and timeout, also when the channel opens only after the call timed out), when the channel closes on its own (for example the connection ended), or when the channel request fails (also when the pool drops the connection while the request is pending). A call refused for this cap does not extend the connection's idle time. See [Connection behavior](#connection-behavior) for when a connection is replaced.
 - The caps hold per server process; each process started by an MCP client has its own counts.
 
 ---
@@ -510,7 +510,7 @@ src/
   config/servers.js     Load + validate servers.json (Zod), lookup functions
   errors.js             Fixed error codes returned to the model
   limits.js             Caps on concurrent calls and on calls and bytes per job
-  ssh/client.js         Connection pool keyed by server ID, 5-min idle timeout, SFTP channels only, channel cap
+  ssh/client.js         Connection pool keyed by server ID, 5-min idle timeout, keepalive, unhealthy connections replaced, SFTP channels only, channel cap
   ssh/host-key.js       Host-key pins: fingerprint form, constant-time verifier
   ssh/sftp.js           Read-only SFTP session facade with a per-call deadline
   ssh/confine.js        Lexical and canonical (realpath) path confinement, open-time checks
@@ -538,6 +538,7 @@ tests/
   refusal-order.test.js Unit: refusals before any network activity
   errors.test.js        Unit: error codes
   limits.test.js        Unit and protocol: caps on calls, bytes and channels against the fake
+  pool-health.test.js   Unit: unhealthy connections replaced, keepalive, pending requests bounded, against the fake
   boundaries.test.js    Unit: module boundaries of the SFTP layer
   no-exec-guard.test.js Unit: static never-exec guard rules and src/ check
   no-exec-runtime.test.js  Unit: no process or remote command at runtime
@@ -557,7 +558,18 @@ tests/
 
 ## Connection behavior
 
-SSH connections are pooled per server ID with a 5-minute idle timeout. If a connection has been idle for 5 minutes it is closed and a new one is opened on the next tool call. Concurrent first calls to the same server share one connection attempt. Each tool call opens its own SFTP channel on the pooled connection and closes it when the call ends, fails or times out. At most 4 channels are open at once per connection; see [Limits](#limits). There is no persistent daemon — the process lives only while Claude Code has it spawned.
+SSH connections are pooled per server ID with a 5-minute idle timeout. If a connection has been idle for 5 minutes it is closed and a new one is opened on the next tool call. Concurrent first calls to the same server share one connection attempt. Each tool call opens its own SFTP channel on the pooled connection and closes it when the call ends, fails or times out. At most 4 channels are open or being opened at once per connection, so at most 4 channel requests are pending on it; see [Limits](#limits). There is no persistent daemon — the process lives only while Claude Code has it spawned.
+
+Unhealthy connections are replaced (constants in `src/ssh/client.js`):
+
+- Keepalive: the client sends an SSH keepalive after 15 seconds without a channel or request reply from the server (`KEEPALIVE_INTERVAL_MS`; ssh2 restarts the timer only on those replies, so a busy connection that opens no new channel still sends one every 15 seconds) and closes the connection after 3 unanswered keepalives in a row (`KEEPALIVE_COUNT_MAX`).
+- A connection that errors, ends or closes (a failed keepalive included) is dropped; the next call opens a new one.
+- A connection on which 3 calls in a row ran out of time (`MAX_CONSECUTIVE_TIMEOUTS`), while requesting the channel or while reading, is closed at once and the next call opens a new one. A call that opened a channel and ended within its deadline, successful or not, resets the count. A call whose deadline expired while the connection was being made takes no channel slot and requests no channel.
+- A connection on which 3 channel requests are still unanswered after their calls ran out of time is closed at once too, even when other calls succeeded in between, so unanswered requests cannot take every channel slot.
+- When a connection is dropped, every channel request still pending on it fails at once (the call gets `E_REMOTE`) and its slot is given back. Calls still running on a connection closed for timeouts fail too.
+- Every new connection, including a replacement, verifies the host key against the registry pins (see [Host-key pins](#host-key-pins)).
+
+The time-outs and failures keep their fixed codes (`E_TIMEOUT`, `E_REMOTE`); a replacement adds no audit record or reason of its own.
 
 Graceful shutdown (`SIGINT` / `SIGTERM`) closes all open SSH connections before exiting.
 
