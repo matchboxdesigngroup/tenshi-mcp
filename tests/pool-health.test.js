@@ -221,6 +221,28 @@ describe('dropped connection', () => {
   })
 })
 
+describe('closing the pool', () => {
+  it('fails a pending channel request at once even when the socket never closes', async () => {
+    expect(await realpath()).toBe(ROOT)
+    const hungBefore = fake.events.sftpHung
+    fake.hangSftpSessions(1)
+    const started = Date.now()
+    const pending = codeOf(realpath(5000))
+    await fake.waitFor(() => fake.events.sftpHung === hungBefore + 1)
+    // The peer goes away without a trace: the client's end is never answered.
+    forwarder.stall({ holdOpen: true })
+    try {
+      closeAll()
+      expect(await pending).toBe(ERROR_CODES.REMOTE)
+      expect(Date.now() - started).toBeLessThan(4000)
+      expect(channelsInUse('fake-server')).toBe(0)
+    } finally {
+      forwarder.disconnect()
+    }
+    expect(await realpath()).toBe(ROOT)
+  })
+})
+
 describe('keepalive', () => {
   it('replaces a connection whose keepalives go unanswered', async () => {
     keepaliveOverride = 50

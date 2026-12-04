@@ -13,7 +13,7 @@ import { createHostVerifier } from './host-key.js'
 // a new one (host key verified again, like the first connection), when
 // - it errors, ends or closes (this includes a failed keepalive: ssh2 emits
 //   an error and closes the socket after KEEPALIVE_COUNT_MAX unanswered
-//   keepalives), or
+//   keepalives; an ended or closed connection is found by the next call), or
 // - MAX_CONSECUTIVE_TIMEOUTS calls in a row on it ran out of time (src/ssh/
 //   sftp.js reports each call's outcome; a call that ends within its
 //   deadline, successful or not, resets the count), or
@@ -22,8 +22,9 @@ import { createHostVerifier } from './host-key.js'
 //   this, unanswered requests between successful calls would keep their
 //   slots until every slot was taken.
 // Such a connection is destroyed at once, so calls still running on it fail.
-// Dropping a connection fails every channel request still pending on it, so
-// each slot is given back even when the server never answers.
+// Dropping a connection fails every channel request still pending on it at
+// once, so each slot is given back even when the socket never closes (ssh2
+// fails them only when it does).
 
 /**
  * @typedef {{
@@ -177,11 +178,8 @@ async function acquire(serverId) {
         // After the handshake node-ssh no longer listens for 'error'; without
         // a listener a later socket error would be thrown by the emitter. A
         // failed keepalive is reported as an error too. A connection that
-        // ends or closes is dropped at once, failing its pending requests.
-        const lost = () => drop(serverId, created)
-        ssh.connection?.on('error', lost)
-        ssh.connection?.on('end', lost)
-        ssh.connection?.on('close', lost)
+        // ends or closes is dropped by the next acquire (isConnected).
+        ssh.connection?.on('error', () => drop(serverId, created))
         return ssh
       },
       err => {

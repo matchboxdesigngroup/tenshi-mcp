@@ -519,22 +519,30 @@ export async function startCountingSink() {
  * can put a server with a different host key behind the same registry entry.
  * `stall()` discards the bytes of the connections open now, in both
  * directions, without closing them: a connection that went silent (nothing,
- * not even a keepalive, is answered). Closing either end still closes both.
+ * not even a keepalive, is answered). A stalled connection still closes when
+ * either end closes, unless `stall({ holdOpen: true })`: then the forwarder
+ * also ignores the client's end of the connection and never closes it, like a
+ * peer that has gone away without a trace.
  */
 export async function startTcpForwarder(targetPort) {
   let target = targetPort
+  let holdOpen = false
   const sockets = new Set()
-  /** @type {Set<[import('net').Socket, import('net').Socket]>} */
-  const pairs = new Set()
-  const server = createServer(inbound => {
+  /** @type {Map<[import('net').Socket, import('net').Socket], { stalled: boolean }>} */
+  const pairs = new Map()
+  // allowHalfOpen: an end from the client is passed on by pipe() while the
+  // connection flows, and decided below while it is stalled.
+  const server = createServer({ allowHalfOpen: true }, inbound => {
     const outbound = connectTcp(target, '127.0.0.1')
     const pair = [inbound, outbound]
+    const state = { stalled: false }
     sockets.add(inbound)
     sockets.add(outbound)
-    pairs.add(pair)
+    pairs.set(pair, state)
     const done = () => { inbound.destroy(); outbound.destroy(); sockets.delete(inbound); sockets.delete(outbound); pairs.delete(pair) }
     inbound.on('error', done).on('close', done)
     outbound.on('error', done).on('close', done)
+    inbound.on('end', () => { if (state.stalled && !holdOpen) done() })
     inbound.pipe(outbound)
     outbound.pipe(inbound)
   })
@@ -543,14 +551,20 @@ export async function startTcpForwarder(targetPort) {
     host: '127.0.0.1',
     port: server.address().port,
     retarget(port) { target = port },
-    stall() {
-      for (const [inbound, outbound] of pairs) {
+    stall(options = {}) {
+      holdOpen = options.holdOpen === true
+      for (const [[inbound, outbound], state] of pairs) {
+        state.stalled = true
         // Keep reading so an end or close is still seen, but discard the bytes.
         inbound.unpipe(outbound)
         outbound.unpipe(inbound)
         inbound.resume()
         outbound.resume()
       }
+    },
+    /** Close every connection open now, in both directions; keep listening. */
+    disconnect() {
+      for (const s of sockets) s.destroy()
     },
     async close() {
       for (const s of sockets) s.destroy()
