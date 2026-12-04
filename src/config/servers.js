@@ -21,7 +21,7 @@ export const MAX_DIRECTORY_LENGTH = 512
 export function isValidRoot(p) {
   // The length cap is checked by RootSchema (boundedString, UTF-16 units).
   if (typeof p !== 'string' || !p.startsWith('/')) return false
-  if (/[\p{Cc}\p{Cf}\\]/u.test(p) || !p.isWellFormed()) return false
+  if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\\]/u.test(p) || !p.isWellFormed()) return false
   const trimmed = p.length > 1 && p.endsWith('/') ? p.slice(0, -1) : p
   if (trimmed === '/') return false
   return trimmed.slice(1).split('/').every(s => s !== '' && s !== '.' && s !== '..')

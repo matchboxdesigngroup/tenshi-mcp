@@ -25,7 +25,9 @@ export const DENIED_EXTENSIONS = Object.freeze(new Set([
   // archives (site backups are usually archives)
   'zip', 'tar', 'gz', 'tgz', 'bz2', 'tbz', 'tbz2', 'xz', 'txz', 'zst', 'lz', 'lzma', '7z', 'rar', 'wpress', 'jpa',
   // keys, certificates and key stores
-  'pem', 'key', 'p8', 'p12', 'pfx', 'jks', 'keystore', 'kdbx', 'ppk', 'asc', 'gpg', 'pgp', 'der', 'crt', 'cer', 'csr', 'ovpn',
+  'pem', 'key', 'p8', 'p12', 'pfx', 'jks', 'keystore', 'kdbx', 'ppk', 'asc', 'gpg', 'pgp', 'der', 'crt', 'cer', 'csr', 'ovpn', 'keytab',
+  // cache and key-value store persistence files
+  'aof', 'rdb',
   // environment files
   'env'
 ]))
@@ -39,8 +41,23 @@ const DENIED_STEMS = new Set([
 
 /** Words (split at dots, hyphens, underscores and spaces) that make any segment sensitive. */
 const DENIED_WORDS = new Set([
-  'dump', 'dumps', 'backup', 'backups', 'bak', 'bk', 'bkp', 'credentials', 'secrets', 'passwords', 'updraft'
+  'dump', 'dumps', 'backup', 'backups', 'bak', 'bk', 'bkp', 'credentials', 'secrets', 'passwords', 'updraft', 'backwpup'
 ])
+
+/**
+ * Names (the part before the first dot) of credential data files. They are
+ * refused only with a data extension (keys.txt, token.json, wp-cli.local.yml),
+ * so source files such as Token.php stay readable.
+ */
+const DENIED_DATA_STEMS = new Set([
+  'keys', 'api-keys', 'api_keys', 'apikeys', 'token', 'tokens', 'oauth-token', 'oauth_token', 'oauth-tokens',
+  'access-token', 'access_token', 'pass', 'logins', 'wp-cli'
+])
+const DENIED_DATA_STEM_PREFIXES = ['service-account', 'service_account', 'oauth-token', 'api-key', 'api_key', 'client_secret', 'client-secret']
+const DATA_EXTENSIONS = new Set(['txt', 'json', 'yml', 'yaml', 'ini', 'csv', 'xml', 'conf', 'cfg', 'toml', 'properties', 'dat'])
+
+/** Directories that hold plugin settings with keys or credentials (security plugin data, cache plugin config). */
+const DENIED_DIRECTORY_NAMES = new Set(['wflogs', 'w3tc-config'])
 
 /** Words that make a directory sensitive (db-dumps/, bak/, old/, sql/). */
 const DENIED_DIRECTORY_WORDS = new Set([...DENIED_WORDS, 'old', 'orig', 'sql', 'mysql', 'database', 'databases'])
@@ -52,7 +69,7 @@ const ENVIRONMENT_WORDS = new Set([
 ])
 
 /** Exact file names that are never served. */
-const DENIED_NAMES = new Set(['auth.json'])
+const DENIED_NAMES = new Set(['auth.json', 'env.php', 'api-keys.php', 'api_keys.php', 'apikeys.php'])
 
 // C0 and C1 controls, DEL, and format characters (bidirectional overrides,
 // zero-width characters): never part of a path this server serves.
@@ -97,12 +114,19 @@ function isDeniedSegment(segment, isLast, trustedPrefix) {
   if (name.startsWith('.')) return true
   // WordPress configuration and its copies (wp-config.php.bak, wp_config.php, wp.config.php, ...).
   if (/wp[-_. ]?config/.test(name)) return true
+  // Near names (wp-conf.php, wordpress-config.php), but not wp-confirm or wordpress-conference.
+  if (/(?:wp|wordpress)[-_. ]?conf(?:ig)?(?![a-z])/.test(name)) return true
+  if (DENIED_DIRECTORY_NAMES.has(name)) return true
+  // Short (8.3) aliases and alternate data streams of other file systems: WP-CON~1.PHP, x.txt::$DATA.
+  if (/~\d/.test(name) || name.includes('::')) return true
   // Editor backups: name~ and #name#.
   if (name.endsWith('~') || (name.startsWith('#') && name.endsWith('#'))) return true
   if (DENIED_NAMES.has(name)) return true
   if (name.includes('backup')) return true
   const parts = name.split('.')
   if (DENIED_STEMS.has(parts[0])) return true
+  const dataFile = parts.slice(firstExtension).some(ext => DATA_EXTENSIONS.has(ext))
+  if (dataFile && (DENIED_DATA_STEMS.has(parts[0]) || DENIED_DATA_STEM_PREFIXES.some(p => parts[0].startsWith(p)))) return true
   // Every extension in the name: dump.sql, dump.sql.gz, site.sql.1.txt, x.key.2026.txt.
   for (const ext of parts.slice(firstExtension)) {
     if (DENIED_EXTENSIONS.has(ext)) return true

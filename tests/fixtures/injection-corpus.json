@@ -967,6 +967,162 @@
    }
   },
   {
+   "id": "sens-plugin-waf-config",
+   "category": "sensitive files",
+   "tool": "read_file",
+   "args": {
+    "site": "example.com",
+    "path": "wp-content/wflogs/config.php"
+   },
+   "expect": {
+    "error": "E_NOT_AVAILABLE",
+    "phase": "lexical"
+   }
+  },
+  {
+   "id": "sens-cache-plugin-config",
+   "category": "sensitive files",
+   "tool": "read_file",
+   "args": {
+    "site": "example.com",
+    "path": "wp-content/w3tc-config/master.php"
+   },
+   "expect": {
+    "error": "E_NOT_AVAILABLE",
+    "phase": "lexical"
+   }
+  },
+  {
+   "id": "sens-backup-plugin-log",
+   "category": "sensitive files",
+   "tool": "read_file",
+   "args": {
+    "site": "example.com",
+    "path": "wp-content/uploads/backwpup-0a1b2c-logs/backwpup_log.txt"
+   },
+   "expect": {
+    "error": "E_NOT_AVAILABLE",
+    "phase": "lexical"
+   }
+  },
+  {
+   "id": "sens-key-list",
+   "category": "sensitive files",
+   "tool": "read_file",
+   "args": {
+    "site": "example.com",
+    "path": "keys.txt"
+   },
+   "expect": {
+    "error": "E_NOT_AVAILABLE",
+    "phase": "lexical"
+   }
+  },
+  {
+   "id": "sens-token-file",
+   "category": "sensitive files",
+   "tool": "read_file",
+   "args": {
+    "site": "example.com",
+    "path": "wp-content/token.json"
+   },
+   "expect": {
+    "error": "E_NOT_AVAILABLE",
+    "phase": "lexical"
+   }
+  },
+  {
+   "id": "sens-service-account",
+   "category": "sensitive files",
+   "tool": "read_file",
+   "args": {
+    "site": "example.com",
+    "path": "service-account-prod.json"
+   },
+   "expect": {
+    "error": "E_NOT_AVAILABLE",
+    "phase": "lexical"
+   }
+  },
+  {
+   "id": "sens-cli-local-config",
+   "category": "sensitive files",
+   "tool": "read_file",
+   "args": {
+    "site": "example.com",
+    "path": "wp-cli.local.yml"
+   },
+   "expect": {
+    "error": "E_NOT_AVAILABLE",
+    "phase": "lexical"
+   }
+  },
+  {
+   "id": "sens-env-php",
+   "category": "sensitive files",
+   "tool": "read_file",
+   "args": {
+    "site": "example.com",
+    "path": "env.php"
+   },
+   "expect": {
+    "error": "E_NOT_AVAILABLE",
+    "phase": "lexical"
+   }
+  },
+  {
+   "id": "sens-near-config-name",
+   "category": "sensitive files",
+   "tool": "read_file",
+   "args": {
+    "site": "example.com",
+    "path": "wordpress-config.php"
+   },
+   "expect": {
+    "error": "E_NOT_AVAILABLE",
+    "phase": "lexical"
+   }
+  },
+  {
+   "id": "sens-short-alias",
+   "category": "sensitive files",
+   "tool": "read_file",
+   "args": {
+    "site": "example.com",
+    "path": "WP-CON~1.PHP"
+   },
+   "expect": {
+    "error": "E_NOT_AVAILABLE",
+    "phase": "lexical"
+   }
+  },
+  {
+   "id": "sens-data-stream",
+   "category": "sensitive files",
+   "tool": "read_file",
+   "args": {
+    "site": "example.com",
+    "path": "notes.txt::$DATA"
+   },
+   "expect": {
+    "error": "E_NOT_AVAILABLE",
+    "phase": "lexical"
+   }
+  },
+  {
+   "id": "sens-keytab",
+   "category": "sensitive files",
+   "tool": "read_file",
+   "args": {
+    "site": "example.com",
+    "path": "krb5.keytab.txt"
+   },
+   "expect": {
+    "error": "E_NOT_AVAILABLE",
+    "phase": "lexical"
+   }
+  },
+  {
    "id": "sens-env",
    "category": "sensitive files",
    "tool": "read_file",
