@@ -195,6 +195,31 @@ describe('hung SFTP subsystem', () => {
   })
 })
 
+describe('deadline expired during the handshake', () => {
+  it('holds no slot against a hung subsystem, and a later call succeeds once the subsystem answers', async () => {
+    const hungBefore = fake.events.sftpHung
+    fake.hangSftpSessions(Number.MAX_SAFE_INTEGER)
+    const releaseAuth = fake.holdAuthentication()
+    let codes
+    try {
+      codes = await Promise.all(Array.from({ length: MAX_CHANNELS_PER_SERVER }, () => codeOf(realpath(SHORT_MS))))
+    } finally {
+      releaseAuth()
+    }
+    expect(codes).toEqual(Array(MAX_CHANNELS_PER_SERVER).fill(ERROR_CODES.TIMEOUT))
+    await fake.waitFor(() => fake.openConnections() === 1)
+    // Let the abandoned calls see the ready connection: none requests a channel.
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(channelsInUse('fake-server')).toBe(0)
+    expect(fake.events.sftpHung).toBe(hungBefore)
+
+    // The subsystem recovers: the next call is not refused for the channel cap.
+    fake.hangSftpSessions(0)
+    expect(await realpath()).toBe(ROOT)
+    expect(channelsInUse('fake-server')).toBe(0)
+  })
+})
+
 describe('dropped connection', () => {
   it('is replaced, and the next call succeeds', async () => {
     expect(await realpath()).toBe(ROOT)

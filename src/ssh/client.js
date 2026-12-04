@@ -228,8 +228,8 @@ function requestChannel(serverId, entry, signal) {
       reject(err)
     }
     entry.pending.add(fail)
-    // Already aborted: the time ran out before the connection was ready, so
-    // it says nothing about this connection's health.
+    // openSftpChannel refuses a call whose signal already aborted; this check
+    // only keeps such a call from counting against the connection.
     if (signal && !signal.aborted) signal.addEventListener('abort', onAbort, { once: true })
     entry.ssh.requestSFTP().then(channel => {
       if (settled) {
@@ -247,11 +247,14 @@ function requestChannel(serverId, entry, signal) {
  * src/ssh/sftp.js calls this; it wraps the channel in a read-only facade,
  * closes it when the call ends, fails or times out, and then calls
  * `release` with the call's outcome: `'timeout'` when the call ran out of
- * time (counts toward MAX_CONSECUTIVE_TIMEOUTS), `'ok'` when it ended
- * within its deadline, successful or not (resets the count). Without an
- * outcome the slot is only given back. `options.signal` aborts when the
- * call's deadline expires; an abort while the channel is being requested
- * counts as a timeout on this connection. An id that is not in the registry
+ * time (counts toward MAX_CONSECUTIVE_TIMEOUTS), `'ok'` when the call
+ * opened a channel and ended within its deadline, successful or not
+ * (resets the count). Without an outcome the slot is only given back.
+ * `options.signal` aborts when the call's deadline expires; an abort while
+ * the channel is being requested counts as a timeout on this connection. A
+ * call whose signal aborted while the connection was being made fails with
+ * E_TIMEOUT after the connection is ready, without taking a slot or
+ * requesting a channel. An id that is not in the registry
  * fails with E_NOT_AVAILABLE before any network activity. When
  * MAX_CHANNELS_PER_SERVER channels are already taken on the connection, the
  * call fails with E_LIMIT (reason `limit_channels`) and opens nothing, so
@@ -269,6 +272,9 @@ export async function openSftpChannel(serverId, options = {}) {
     throw new ToolError(ERROR_CODES.NOT_AVAILABLE, { cause: err, reason: 'unknown_site' })
   }
   const entry = await acquire(serverId)
+  // The call's deadline expired while the connection was being made: the
+  // caller already has E_TIMEOUT, so take no slot and request no channel.
+  if (options.signal?.aborted) throw new ToolError(ERROR_CODES.TIMEOUT, { reason: 'timeout' })
   if (entry.channels >= MAX_CHANNELS_PER_SERVER) {
     throw new ToolError(ERROR_CODES.LIMIT, { reason: 'limit_channels' })
   }

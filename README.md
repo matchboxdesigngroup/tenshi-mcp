@@ -562,9 +562,9 @@ SSH connections are pooled per server ID with a 5-minute idle timeout. If a conn
 
 Unhealthy connections are replaced (constants in `src/ssh/client.js`):
 
-- Keepalive: the client sends an SSH keepalive after 15 seconds without traffic (`KEEPALIVE_INTERVAL_MS`) and closes the connection after 3 unanswered keepalives in a row (`KEEPALIVE_COUNT_MAX`).
+- Keepalive: the client sends an SSH keepalive after 15 seconds without a channel or request reply from the server (`KEEPALIVE_INTERVAL_MS`; ssh2 restarts the timer only on those replies, so a busy connection that opens no new channel still sends one every 15 seconds) and closes the connection after 3 unanswered keepalives in a row (`KEEPALIVE_COUNT_MAX`).
 - A connection that errors, ends or closes (a failed keepalive included) is dropped; the next call opens a new one.
-- A connection on which 3 calls in a row ran out of time (`MAX_CONSECUTIVE_TIMEOUTS`), while requesting the channel or while reading, is closed at once and the next call opens a new one. A call that ends within its deadline, successful or not, resets the count.
+- A connection on which 3 calls in a row ran out of time (`MAX_CONSECUTIVE_TIMEOUTS`), while requesting the channel or while reading, is closed at once and the next call opens a new one. A call that opened a channel and ended within its deadline, successful or not, resets the count. A call whose deadline expired while the connection was being made takes no channel slot and requests no channel.
 - A connection on which 3 channel requests are still unanswered after their calls ran out of time is closed at once too, even when other calls succeeded in between, so unanswered requests cannot take every channel slot.
 - When a connection is dropped, every channel request still pending on it fails at once (the call gets `E_REMOTE`) and its slot is given back. Calls still running on a connection closed for timeouts fail too.
 - Every new connection, including a replacement, verifies the host key against the registry pins (see [Host-key pins](#host-key-pins)).

@@ -308,9 +308,29 @@ describe('cap on SFTP channels per server connection', () => {
   })
 
   it('releases the slot of a channel that arrives after the call timed out', async () => {
+    expect(await withSftpSession('fake-server', session => session.realpath(ROOT))).toBe(ROOT)
+    const sessionsBefore = fake.events.sftpSessionsOpened
+    const releaseSftp = fake.holdSftpSessions()
+    let timedOut
+    try {
+      timedOut = await withSftpSession('fake-server', session => session.realpath(ROOT), { timeoutMs: 200 }).catch(e => e)
+      expect(channelsInUse('fake-server')).toBe(1)
+    } finally {
+      releaseSftp()
+    }
+    expect(timedOut.code).toBe(ERROR_CODES.TIMEOUT)
+    // The channel still opens late; it is closed and its slot given back.
+    await fake.waitFor(() => fake.events.sftpSessionsOpened === sessionsBefore + 1)
+    await fake.waitFor(() => channelsInUse('fake-server') === 0)
+    await fake.waitFor(() => fake.openSftpSessions() === 0)
+    expect(await withSftpSession('fake-server', session => session.realpath(ROOT))).toBe(ROOT)
+  })
+
+  it('takes no slot and requests no channel for a call that timed out while connecting', async () => {
     closeAll()
     await fake.waitFor(() => fake.openConnections() === 0)
     const sessionsBefore = fake.events.sftpSessionsOpened
+    const connectionsBefore = fake.events.connections
     const releaseAuth = fake.holdAuthentication()
     let timedOut
     try {
@@ -320,10 +340,11 @@ describe('cap on SFTP channels per server connection', () => {
       releaseAuth()
     }
     expect(timedOut.map(e => e.code)).toEqual(Array(MAX_CHANNELS_PER_SERVER).fill(ERROR_CODES.TIMEOUT))
-    // The channels still open late; each is closed and its slot given back.
-    await fake.waitFor(() => fake.events.sftpSessionsOpened === sessionsBefore + MAX_CHANNELS_PER_SERVER)
-    await fake.waitFor(() => channelsInUse('fake-server') === 0)
-    await fake.waitFor(() => fake.openSftpSessions() === 0)
+    await fake.waitFor(() => fake.events.connections === connectionsBefore + 1 && fake.openConnections() === 1)
+    // Let the abandoned calls see the ready connection.
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(channelsInUse('fake-server')).toBe(0)
+    expect(fake.events.sftpSessionsOpened).toBe(sessionsBefore)
     expect(await withSftpSession('fake-server', session => session.realpath(ROOT))).toBe(ROOT)
   })
 })

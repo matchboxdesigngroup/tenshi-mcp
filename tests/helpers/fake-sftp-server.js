@@ -169,6 +169,8 @@ export async function startFakeSftpServer({ files }) {
   let refuseSftp = 0
   // SFTP subsystem requests still to leave unanswered (see hangSftpSessions).
   let hangSftp = 0
+  // When set, SFTP subsystem requests wait until the gate resolves (see holdSftpSessions).
+  let sftpGate = null
 
   function record(op, extra = {}) {
     events.ops.push({ op, ...extra })
@@ -319,7 +321,8 @@ export async function startFakeSftpServer({ files }) {
             rej?.()
           })
         }
-        session.on('sftp', (acc, rej) => {
+        session.on('sftp', async (acc, rej) => {
+          if (sftpGate) await sftpGate
           if (hangSftp > 0) {
             hangSftp--
             events.sftpHung++
@@ -355,6 +358,12 @@ export async function startFakeSftpServer({ files }) {
     /** Leave the next `n` SFTP subsystem requests unanswered (the client waits until it gives up). */
     hangSftpSessions(n) {
       hangSftp = n
+    },
+    /** Hold every SFTP subsystem request until the returned function is called; then answer it. */
+    holdSftpSessions() {
+      let release
+      sftpGate = new Promise(resolve => { release = resolve })
+      return () => { sftpGate = null; release() }
     },
     /** Hold every authentication until the returned function is called. */
     holdAuthentication() {
