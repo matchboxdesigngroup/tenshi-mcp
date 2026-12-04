@@ -25,6 +25,11 @@ const available = findOpenSsh() !== null
 // internal-sftp: no command and no shell, one line on stdout, exit status 1.
 const SFTP_ONLY_SESSION = { stdout: 'This service allows sftp connections only.\n', code: 1 }
 
+// SFTP extensions that write; internal-sftp -R must not list any of them.
+const WRITE_EXTENSIONS = ['posix-rename@openssh.com', 'hardlink@openssh.com', 'fsync@openssh.com', 'lsetstat@openssh.com', 'copy-data']
+// What the test records when ssh2 refuses to send an extension the server did not list.
+const NOT_ADVERTISED = 'not sent: Server does not support this extended request'
+
 /** An SSH agent with no keys; it only lets ssh2 send an agent forwarding request. */
 class EmptyAgent extends ssh2.BaseAgent {
   getIdentities(cb) { cb(null, []) }
@@ -333,8 +338,13 @@ describe.skipIf(!available)('real OpenSSH server', () => {
       expect(before.emptyDir).toBe(true)
       const client = await rawConnect(sshd)
       let results
+      let advertised
       try {
         const sftp = await rawSftp(client)
+        // The extensions the server listed in its SFTP VERSION reply, as ssh2
+        // (version pinned in the lockfile) parsed them. internal-sftp -R does
+        // not list the extensions that write, so ssh2 does not send those.
+        advertised = Object.keys(sftp._extensions ?? {})
         const status = send => new Promise(resolve => {
           try {
             send(err => resolve(err ? (err.code ?? err.message) : 'done'))
@@ -365,8 +375,17 @@ describe.skipIf(!available)('real OpenSSH server', () => {
       } finally {
         client.end()
       }
-      // SSH_FX_PERMISSION_DENIED from internal-sftp -R for every request.
-      expect(results).toEqual(Object.fromEntries(Object.keys(results).map(k => [k, 3])))
+      // Read-only extensions are listed (so the list was read), none that writes.
+      expect(advertised).toEqual(expect.arrayContaining(['statvfs@openssh.com', 'limits@openssh.com']))
+      expect(advertised.filter(name => WRITE_EXTENSIONS.includes(name))).toEqual([])
+      // SSH_FX_PERMISSION_DENIED from internal-sftp -R for every base protocol
+      // request; an extension request is refused the same way or, as the
+      // server does not list it, never sent.
+      const extensionOps = ['fsync', 'lsetstat', 'posixRename', 'hardlink']
+      expect(results).toEqual(Object.fromEntries(Object.keys(results).map(k => [
+        k,
+        extensionOps.includes(k) ? expect.toBeOneOf([3, NOT_ADVERTISED]) : 3
+      ])))
       expect(snapshot()).toEqual(before)
     })
 
